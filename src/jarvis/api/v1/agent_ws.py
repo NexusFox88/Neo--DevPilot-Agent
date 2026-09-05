@@ -165,17 +165,36 @@ async def get_agent_status(device_id: str):
 
 @router.post("/agents/{device_id}/execute")
 async def execute_on_agent(device_id: str, request: dict):
-    """Execute command on a specific agent."""
+    """Execute a HUMAN-typed command on a specific agent.
+
+    Trust model: the command comes from the user's own phone terminal,
+    so shell semantics are allowed — we only guard against catastrophic,
+    almost-certainly-unintended patterns. (Agent/LLM-generated commands
+    go through the strict parser in run_paired_command instead.)
+    """
+    from jarvis.security.command_policy import assess_human_command
+    from jarvis.security.audit import audit_log
+
     registry = get_agent_registry()
 
     command = request.get("command")
     timeout = request.get("timeout", 60)
 
-    if not command:
+    if not command or not isinstance(command, str):
         return {
             "success": False,
             "error": "command is required"
         }
+
+    decision = assess_human_command(command)
+    if not decision.allowed:
+        audit_log(
+            "direct_execute_blocked",
+            pairing_code=device_id,
+            detail={"command": command, "reason": decision.reason},
+            success=False,
+        )
+        return {"success": False, "error": decision.reason}
 
     result = await registry.send_command_to_agent(
         device_id.strip().upper(),

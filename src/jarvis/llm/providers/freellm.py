@@ -7,11 +7,11 @@ Works in cloud deployments without local dependencies.
 """
 
 import os
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 import httpx
 
-from jarvis.llm.client import LLMClient
+from jarvis.llm.client import LLMClient, LLMResponse, ToolCallPayload
 from jarvis.core.logging import get_logger
 from jarvis.core.exceptions import LLMConnectionError, LLMResponseError
 from jarvis.config import get_settings
@@ -76,6 +76,59 @@ class FreeLLMClient(LLMClient):
         """
         Send a chat message to FreeLLM.
         """
+        data = await self._chat_raw(messages, system, **kwargs)
+        return data["choices"][0]["message"]["content"]
+
+    async def chat_with_tools(
+        self,
+        messages: list[dict[str, str]],
+        system: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        **kwargs,
+    ) -> LLMResponse:
+        """Chat with native function calling; degrades to text on rejection.
+
+        FreeLLM rotates across many free-tier models and not all of them
+        accept a `tools` parameter. If the request fails with tools, we
+        retry once without them — the caller's typed text parser takes
+        over, so the agent loop keeps working on any model.
+        """
+        model = kwargs.get("model", self.model)
+        try:
+            data = await self._chat_raw(messages, system, tools=tools, **kwargs)
+        except LLMResponseError as e:
+            if not tools:
+                raise
+            logger.warning("Tools request rejected (%s); retrying in text mode", e)
+            data = await self._chat_raw(messages, system, **kwargs)
+
+        choice = (data.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        tool_calls = [
+            ToolCallPayload(
+                id=tc.get("id", ""),
+                name=(tc.get("function") or {}).get("name", ""),
+                arguments=(tc.get("function") or {}).get("arguments", "{}"),
+            )
+            for tc in (message.get("tool_calls") or [])
+            if isinstance(tc, dict)
+        ]
+        return LLMResponse(
+            content=message.get("content") or "",
+            model=data.get("model", model),
+            tool_calls=tool_calls,
+            usage=data.get("usage"),
+            finish_reason=choice.get("finish_reason"),
+        )
+
+    async def _chat_raw(
+        self,
+        messages: list[dict[str, str]],
+        system: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        **kwargs,
+    ) -> dict:
+        """POST one chat completion and return the raw response JSON."""
         if not self.api_key:
             raise LLMConnectionError(
                 "FreeLLM API key not configured. Set JARVIS_FREELLM_API_KEY environment variable."
@@ -92,6 +145,15 @@ class FreeLLMClient(LLMClient):
             })
 
         model = kwargs.get("model", self.model)
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": api_messages,
+            "temperature": kwargs.get("temperature", 0.7),
+            "max_tokens": kwargs.get("max_tokens", 4096),
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = kwargs.get("tool_choice", "auto")
 
         try:
             response = await self._client.post(
@@ -100,22 +162,20 @@ class FreeLLMClient(LLMClient):
                     "Authorization": f"Bearer {self.api_key}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": model,
-                    "messages": api_messages,
-                    "temperature": kwargs.get("temperature", 0.7),
-                    "max_tokens": kwargs.get("max_tokens", 4096),
-                },
+                json=payload,
             )
 
             if response.status_code != 200:
-                error_data = response.json()
+                error_data = {}
+                try:
+                    error_data = response.json()
+                except Exception:
+                    pass
                 raise LLMResponseError(
-                    f"FreeLLM API error: {error_data.get('error', {}).get('message', 'Unknown error')}"
+                    f"FreeLLM API error: {error_data.get('error', {}).get('message', f'HTTP {response.status_code}')}"
                 )
 
-            data = response.json()
-            return data["choices"][0]["message"]["content"]
+            return response.json()
 
         except httpx.TimeoutException:
             raise LLMResponseError(f"FreeLLM request timed out after {self.timeout}s")

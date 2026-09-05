@@ -2,7 +2,18 @@
 API Key Authentication Middleware.
 
 Validates API key for protected endpoints.
+
+Behavior:
+  - If an API key IS configured: every non-public request must carry a
+    matching `X-API-Key` header (compared in constant time).
+  - If no key is configured: requests pass, but a loud one-time warning
+    is logged — set `JARVIS_REQUIRE_API_KEY=true` to fail closed instead
+    (503 with setup instructions) so an unconfigured deploy can never
+    silently run open.
+  - CORS preflights (OPTIONS) always pass: they carry no credentials.
 """
+
+import secrets
 
 from fastapi import Request, HTTPException, Security
 from fastapi.security import APIKeyHeader
@@ -27,6 +38,15 @@ PUBLIC_ENDPOINTS = {
     "/api/v1/system/health",
 }
 
+_warned_open_auth = False
+
+
+def _matches_configured(api_key: str | None, configured: str) -> bool:
+    """Constant-time comparison — never `==` on secrets."""
+    if not api_key:
+        return False
+    return secrets.compare_digest(api_key, configured)
+
 
 async def verify_api_key(api_key: str = Security(api_key_header)) -> str:
     """
@@ -39,21 +59,21 @@ async def verify_api_key(api_key: str = Security(api_key_header)) -> str:
     """
     settings = get_settings()
 
-    # Skip if no API key configured
     if not settings.api_key:
+        if settings.require_api_key:
+            raise HTTPException(
+                status_code=503,
+                detail="Server is locked (JARVIS_REQUIRE_API_KEY=true) but no API key is configured.",
+            )
         return "no-auth"
 
-    if not api_key:
+    if not _matches_configured(api_key, settings.api_key):
+        if api_key:
+            logger.warning("Invalid API key attempt")
+            raise HTTPException(status_code=403, detail="Invalid API key")
         raise HTTPException(
             status_code=401,
             detail="Missing API key. Provide X-API-Key header.",
-        )
-
-    if api_key != settings.api_key:
-        logger.warning("Invalid API key attempt")
-        raise HTTPException(
-            status_code=403,
-            detail="Invalid API key",
         )
 
     return api_key
@@ -64,14 +84,35 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
     Middleware to validate API key on all requests.
 
     Checks X-API-Key header against configured key.
-    Public endpoints are exempted.
+    Public endpoints and CORS preflights are exempted.
     """
 
     async def dispatch(self, request: Request, call_next):
+        global _warned_open_auth
         settings = get_settings()
 
-        # Skip if no API key configured (development mode)
+        # CORS preflight carries no credentials — always pass.
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
         if not settings.api_key:
+            if settings.require_api_key:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": (
+                            "Authentication required: set JARVIS_API_KEY on the server "
+                            "and add the same key in the app's settings."
+                        ),
+                        "code": "AUTH_REQUIRED_NOT_CONFIGURED",
+                    },
+                )
+            if not _warned_open_auth:
+                _warned_open_auth = True
+                logger.warning(
+                    "AUTH: no API key configured — all endpoints are OPEN. "
+                    "Set JARVIS_API_KEY (and JARVIS_REQUIRE_API_KEY=true to fail closed)."
+                )
             return await call_next(request)
 
         # Check if endpoint is public
@@ -79,7 +120,6 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         if path in PUBLIC_ENDPOINTS or path.startswith("/docs") or path.startswith("/redoc"):
             return await call_next(request)
 
-        # Validate API key
         api_key = request.headers.get("X-API-Key")
 
         if not api_key:
@@ -91,8 +131,8 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
                 },
             )
 
-        if api_key != settings.api_key:
-            logger.warning(f"Invalid API key from {request.client.host}")
+        if not _matches_configured(api_key, settings.api_key):
+            logger.warning(f"Invalid API key from {request.client.host if request.client else 'unknown'}")
             return JSONResponse(
                 status_code=403,
                 content={

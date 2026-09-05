@@ -7,10 +7,10 @@ Provides metrics collection, aggregation, and export.
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Callable
-from threading import Lock
+from threading import RLock
 
 from jarvis.core.logging import get_logger
 
@@ -68,7 +68,7 @@ class Metric:
         self.description = description
         self.metric_type = metric_type
         self.label_names = labels or []
-        self._lock = Lock()
+        self._lock = RLock()  # re-entrant: to_dict() nests through super().to_dict()
         self._values: dict[tuple, MetricValue] = {}
 
     def _label_key(self, labels: dict[str, str]) -> tuple:
@@ -105,7 +105,7 @@ class Counter(Metric):
             if key not in self._values:
                 self._values[key] = MetricValue(value=0, labels=labels)
             self._values[key].value += value
-            self._values[key].timestamp = datetime.utcnow()
+            self._values[key].timestamp = datetime.now(timezone.utc)
 
     def get(self, labels: dict[str, str] | None = None) -> float:
         """Get current counter value."""
@@ -139,7 +139,7 @@ class Gauge(Metric):
             if key not in self._values:
                 self._values[key] = MetricValue(value=0, labels=labels)
             self._values[key].value += value
-            self._values[key].timestamp = datetime.utcnow()
+            self._values[key].timestamp = datetime.now(timezone.utc)
 
     def dec(self, value: float = 1.0, labels: dict[str, str] | None = None) -> None:
         """Decrement the gauge."""
@@ -238,7 +238,7 @@ class MetricsRegistry:
 
     def __init__(self):
         self._metrics: dict[str, Metric] = {}
-        self._lock = Lock()
+        self._lock = RLock()  # re-entrant: to_dict() nests through super().to_dict()
 
     def register(self, metric: Metric) -> Metric:
         """Register a metric."""

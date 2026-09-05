@@ -29,8 +29,17 @@ from jarvis.core.exceptions import (
 router = APIRouter()
 logger = get_logger("jarvis.api.mobile.agent_stream")
 
-# Timeout for the entire agent loop (in seconds)
-DEFAULT_AGENT_TIMEOUT = 120
+# Timeout floor / ceiling for the entire agent loop (in seconds). The
+# actual budget is DERIVED from max_steps so it is mathematically
+# sufficient: a fixed 120s cap killed 8-step tasks after doing real work.
+MIN_AGENT_TIMEOUT = 120
+MAX_AGENT_TIMEOUT = 600
+# Per-step allowance: tool timeout + LLM turn overhead.
+STEP_OVERHEAD_S = 20
+
+
+def _agent_timeout_budget(max_steps: int, step_timeout: int) -> int:
+    return max(MIN_AGENT_TIMEOUT, min(MAX_AGENT_TIMEOUT, 60 + max_steps * (step_timeout + STEP_OVERHEAD_S)))
 
 
 def _sse(data: dict) -> str:
@@ -70,8 +79,14 @@ async def agent_stream(request: AgentStreamRequest):
         total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
         try:
-            # Wrap the entire agent loop in a timeout
-            async with asyncio.timeout(DEFAULT_AGENT_TIMEOUT):
+            # Wrap the entire agent loop in a DERIVED timeout that can
+            # actually accommodate max_steps tool rounds.
+            from jarvis.config import get_settings
+            settings = get_settings()
+            budget = _agent_timeout_budget(
+                request.max_steps, settings.agent_step_timeout
+            )
+            async with asyncio.timeout(budget):
                 sid = get_or_create_session(request.session_id)
                 yield _sse({"type": "session", "session_id": sid})
 
@@ -218,8 +233,8 @@ async def agent_stream(request: AgentStreamRequest):
                 yield "data: [DONE]\n\n"
 
         except asyncio.TimeoutError:
-            logger.error(f"Agent loop timed out after {DEFAULT_AGENT_TIMEOUT}s")
-            yield _sse({"type": "error", "content": f"Request timed out after {DEFAULT_AGENT_TIMEOUT} seconds. Please try a simpler task or increase timeout."})
+            logger.error("Agent loop timed out (derived budget exceeded)")
+            yield _sse({"type": "error", "content": "Request timed out. Please try a simpler task or fewer steps."})
             yield "data: [DONE]\n\n"
         except LLMConnectionError as e:
             logger.error(f"LLM connection error: {e}")

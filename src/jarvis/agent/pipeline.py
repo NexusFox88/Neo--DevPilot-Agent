@@ -519,28 +519,23 @@ class PipelineOrchestrator:
     async def _execute_tool(
         self, tool_name: str, tool_args: dict, context: dict[str, Any]
     ) -> dict[str, Any]:
-        """Execute a tool and return structured result."""
-        if not self.registry.has(tool_name):
-            available = self.registry.list_tools()
-            return {"status": "error", "error": f"Tool '{tool_name}' not found. Available: {available}"}
+        """Execute a tool through ToolInvoker (same gate as the ReAct loop).
 
-        tool = self.registry.get(tool_name)
+        Currently unreachable in production (should_use_pipeline() is
+        False), but if the pipeline is re-enabled it must not become a
+        second, ungated execution path.
+        """
+        from jarvis.agent.invoker import ToolInvoker
 
-        try:
-            result = await asyncio.wait_for(
-                tool.execute(tool_args),
-                timeout=self.step_timeout,
-            )
-            return {
-                "status": result.status,
-                "output": result.output,
-                "error": result.error,
-            }
-        except asyncio.TimeoutError:
-            return {"status": "error", "error": f"Tool '{tool_name}' timed out after {self.step_timeout}s"}
-        except Exception as e:
-            logger.warning("Tool execution error: %s(%s) -> %s", tool_name, tool_args, e)
-            return {"status": "error", "error": str(e)}
+        if not hasattr(self, "_invoker"):
+            self._invoker = ToolInvoker(self.registry)
+
+        result = await self._invoker.invoke(tool_name, tool_args, timeout=self.step_timeout)
+        return {
+            "status": result.status,
+            "output": result.output,
+            "error": result.error,
+        }
 
 
 def should_use_pipeline(message: str) -> bool:

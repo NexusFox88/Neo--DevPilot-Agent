@@ -8,6 +8,7 @@ import asyncio
 import time
 from typing import Any
 
+from jarvis.agent.invoker import ToolInvoker
 from jarvis.agent.models.plan import Plan, PlanStep
 from jarvis.agent.models.result import StepResult
 from jarvis.tools.base import BaseTool, ToolResult
@@ -29,11 +30,9 @@ class Executor:
     """
     Executes plan steps using registered tools.
 
-    Features:
-    - Parameter validation
-    - Timeout handling
-    - Error recovery (retry, continue, abort)
-    - Result collection
+    All tool execution is delegated to ToolInvoker — the same single
+    validate → authorize → execute → audit gate the ReAct loop uses —
+    so both agent paths enforce identical policy.
     """
 
     def __init__(self, tool_registry: ToolRegistry | None = None):
@@ -44,11 +43,13 @@ class Executor:
             tool_registry: Registry of available tools
         """
         self.tool_registry = tool_registry
+        self.invoker = ToolInvoker(tool_registry)
         self.logger = get_logger("jarvis.agent.executor")
 
     def set_tool_registry(self, registry: ToolRegistry):
         """Set the tool registry."""
         self.tool_registry = registry
+        self.invoker = ToolInvoker(registry)
 
     async def execute_step(
         self,
@@ -71,95 +72,33 @@ class Executor:
         start_time = time.time()
         step.mark_running()
 
-        try:
-            # Get tool
-            if not self.tool_registry.has(step.tool_name):
-                raise ToolNotFoundError(step.tool_name)
+        self.logger.info(f"Executing step: {step.tool_name} - {step.description}")
 
-            tool = self.tool_registry.get(step.tool_name)
+        # Single gate: validation, authorization, timeout, audit.
+        tool_result = await self.invoker.invoke(
+            step.tool_name, step.params, timeout=step.timeout
+        )
+        duration_ms = int((time.time() - start_time) * 1000)
 
-            # Validate parameters
-            errors = tool.validate_params(step.params)
-            if errors:
-                raise ToolValidationError(step.tool_name, errors)
-
-            # Execute with timeout
-            self.logger.info(f"Executing step: {step.tool_name} - {step.description}")
-
-            result = await asyncio.wait_for(
-                tool.execute(step.params),
-                timeout=step.timeout,
-            )
-
-            duration_ms = int((time.time() - start_time) * 1000)
-
-            if result.is_success:
-                step.mark_completed(result.output)
-                return StepResult(
-                    step_id=step.step_id,
-                    tool_name=step.tool_name,
-                    status="success",
-                    output=result.output,
-                    duration_ms=duration_ms,
-                )
-            else:
-                step.mark_failed(result.error or "Unknown error")
-                return StepResult(
-                    step_id=step.step_id,
-                    tool_name=step.tool_name,
-                    status="error",
-                    error=result.error,
-                    output=result.output,
-                    duration_ms=duration_ms,
-                )
-
-        except asyncio.TimeoutError:
-            duration_ms = int((time.time() - start_time) * 1000)
-            error = f"Step timed out after {step.timeout}s"
-            step.mark_failed(error)
-            self.logger.warning(f"Step timeout: {step.tool_name}")
+        if tool_result.is_success:
+            step.mark_completed(tool_result.output)
             return StepResult(
                 step_id=step.step_id,
                 tool_name=step.tool_name,
-                status="error",
-                error=error,
+                status="success",
+                output=tool_result.output,
                 duration_ms=duration_ms,
             )
 
-        except ToolNotFoundError as e:
-            duration_ms = int((time.time() - start_time) * 1000)
-            step.mark_failed(str(e))
-            return StepResult(
-                step_id=step.step_id,
-                tool_name=step.tool_name,
-                status="error",
-                error=str(e),
-                duration_ms=duration_ms,
-            )
-
-        except ToolValidationError as e:
-            duration_ms = int((time.time() - start_time) * 1000)
-            step.mark_failed(str(e))
-            return StepResult(
-                step_id=step.step_id,
-                tool_name=step.tool_name,
-                status="error",
-                error=str(e),
-                duration_ms=duration_ms,
-            )
-
-        except Exception as e:
-            duration_ms = int((time.time() - start_time) * 1000)
-            error = f"Unexpected error: {e}"
-            step.mark_failed(error)
-            self.logger.exception(f"Step execution failed: {e}")
-            return StepResult(
-                step_id=step.step_id,
-                tool_name=step.tool_name,
-                status="error",
-                error=error,
-                duration_ms=duration_ms,
-            )
+        step.mark_failed(tool_result.error or "Unknown error")
+        return StepResult(
+            step_id=step.step_id,
+            tool_name=step.tool_name,
+            status="error",
+            error=tool_result.error,
+            output=tool_result.output,
+            duration_ms=duration_ms,
+        )
 
     async def execute_step_with_retry(
         self,

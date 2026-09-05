@@ -176,16 +176,25 @@ Parameters:
         return "\n\n".join(descriptions)
 
     def _parse_llm_response(self, intent: str, response: str) -> Plan:
-        """Parse LLM response into a Plan."""
-        # Try to extract JSON from response
-        json_match = re.search(r'\{[\s\S]*\}', response)
-        if not json_match:
-            raise PlanningError(f"No JSON found in response: {response[:200]}")
+        """Parse LLM response into a Plan.
 
+        Uses the shared JSON scanner from agent.types (first decodable
+        object, nesting handled) instead of a greedy end-to-end regex
+        that swallowed trailing prose.
+        """
+        from jarvis.agent.types import first_json_object
+
+        data = None
         try:
-            data = json.loads(json_match.group())
-        except json.JSONDecodeError as e:
-            raise PlanningError(f"Invalid JSON in response: {e}")
+            whole = json.loads(response.strip())
+            if isinstance(whole, dict):
+                data = whole
+        except json.JSONDecodeError:
+            pass
+        if data is None:
+            data = first_json_object(response)
+        if data is None:
+            raise PlanningError(f"No JSON found in response: {response[:200]}")
 
         plan = Plan(
             intent=intent,
@@ -193,7 +202,9 @@ Parameters:
         )
 
         for step_data in data.get("steps", []):
-            risk_str = step_data.get("risk", "medium").upper()
+            if not isinstance(step_data, dict):
+                continue
+            risk_str = str(step_data.get("risk", "medium")).upper()
             try:
                 risk = RiskLevel[risk_str]
             except KeyError:
@@ -206,6 +217,15 @@ Parameters:
                 risk_level=risk,
                 requires_approval=risk >= RiskLevel.HIGH,
             )
+            # Parse, don't trust: drop steps naming unknown tools instead
+            # of planning an execution that is guaranteed to fail.
+            if self.tool_registry is not None and step.tool_name and not self.tool_registry.has(step.tool_name):
+                if not plan.reasoning:
+                    plan.reasoning = ""
+                plan.reasoning += (
+                    f" [dropped step: unknown tool '{step.tool_name}']"
+                )
+                continue
             plan.steps.append(step)
 
         return plan
@@ -214,6 +234,32 @@ Parameters:
         if context and context.get("pairing_code"):
             return "run_paired_command"
         return "run_command"
+
+    @staticmethod
+    def _parse_open_intent(intent: str) -> tuple[str, str]:
+        """Parse an 'open'/'code' intent into (action, path).
+
+        Handles forms like:
+          - "open folder <path>"
+          - "open file <path>"
+          - "open <path>"
+          - "code <path>"
+
+        Keyword matching is case-insensitive, but the returned path
+        preserves the original case and any embedded spaces.
+        """
+        rest = re.sub(r'^(?:open|code)\s+', '', intent.strip(), count=1, flags=re.IGNORECASE)
+        action = "open_folder"
+        m = re.match(r'^(folder|dir|directory|project|workspace|file)\s+(.+)$', rest, re.IGNORECASE)
+        if m:
+            keyword = m.group(1).lower()
+            rest = m.group(2)
+            if keyword == "file":
+                action = "open_file"
+        path = rest.strip().strip('"').strip("'")
+        if not path or path.lower() in ("open", "code"):
+            path = "."
+        return action, path
 
     def _parse_simple_intent(self, intent: str, context: dict[str, Any] | None = None) -> Plan:
         """
@@ -276,10 +322,12 @@ Parameters:
         # System info
         elif intent_lower in ("system info", "system status", "health"):
             if remote:
+                # Shell-free path: the laptop agent answers telemetry
+                # requests directly (no command execution involved).
                 plan.add_step(
-                    shell_tool,
-                    {"command": "powershell -NoProfile -Command \"Get-CimInstance Win32_OperatingSystem | Select FreePhysicalMemory,TotalVisibleMemorySize\""},
-                    "Remote memory snapshot",
+                    "paired_system_info",
+                    {},
+                    "Remote system telemetry",
                     RiskLevel.LOW,
                 )
             else:
@@ -287,11 +335,20 @@ Parameters:
 
         # Open VS Code
         elif intent_lower.startswith("code ") or intent_lower.startswith("open "):
-            path = intent_lower.split(maxsplit=1)[1] if " " in intent_lower else "."
+            action, path = self._parse_open_intent(intent)
             if remote:
-                plan.add_step(shell_tool, {"command": f'code "{path}"'}, f"Open {path} in VS Code (remote)", RiskLevel.MEDIUM)
+                new_win = "--new-window " if action == "open_folder" else ""
+                plan.add_step(
+                    shell_tool,
+                    {"command": f'code {new_win}"{path}"'},
+                    f"Open {path} in VS Code (remote)",
+                    RiskLevel.MEDIUM,
+                )
             else:
-                plan.add_step("vscode", {"action": "open_folder", "path": path}, f"Open {path} in VS Code", RiskLevel.LOW)
+                params = {"action": action, "path": path}
+                if action == "open_folder":
+                    params["new_window"] = True
+                plan.add_step("vscode", params, f"Open {path} in VS Code", RiskLevel.LOW)
 
         # Run command (generic)
         elif intent_lower.startswith("run "):

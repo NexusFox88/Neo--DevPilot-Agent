@@ -9,7 +9,7 @@ import json
 import secrets
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timezone, timedelta
 from typing import Dict, Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Depends, WebSocket, WebSocketDisconnect
@@ -67,7 +67,7 @@ class PairingSession:
     expires_at: str
     verified: bool = False
     websocket: Optional[WebSocket] = None
-    last_activity: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    last_activity: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
 class PairingManager:
@@ -84,7 +84,7 @@ class PairingManager:
         phone_id = str(uuid.uuid4())[:12]
         pairing_code = secrets.token_hex(4).upper()  # 8-char code like "A1B2C3D4"
 
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         session = PairingSession(
             phone_id=phone_id,
             pairing_code=pairing_code,
@@ -111,13 +111,13 @@ class PairingManager:
 
         # Check if code has expired
         expires_at = datetime.fromisoformat(session.expires_at)
-        if datetime.utcnow() > expires_at:
+        if datetime.now(timezone.utc) > expires_at:
             logger.warning(f"Pairing code expired: {pairing_code}")
             self.remove_session(phone_id)
             return None
 
         session.verified = True
-        session.last_activity = datetime.utcnow().isoformat()
+        session.last_activity = datetime.now(timezone.utc).isoformat()
 
         logger.info(f"Pairing verified for phone {phone_id}")
         return phone_id
@@ -126,7 +126,7 @@ class PairingManager:
         """Get a pairing session."""
         session = self.sessions.get(phone_id)
         if session:
-            session.last_activity = datetime.utcnow().isoformat()
+            session.last_activity = datetime.now(timezone.utc).isoformat()
         return session
 
     def remove_session(self, phone_id: str) -> bool:

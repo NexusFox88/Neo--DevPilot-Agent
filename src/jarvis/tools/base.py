@@ -6,8 +6,8 @@ All tools must inherit from BaseTool and implement the execute method.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, ClassVar
+from datetime import datetime, timezone
+from typing import Any, ClassVar, Union
 
 from jarvis.core.constants import RiskLevel
 from jarvis.core.logging import get_logger
@@ -16,41 +16,79 @@ logger = get_logger("jarvis.tools.base")
 
 
 @dataclass
+class ToolSuccess:
+    """The tool succeeded and produced output."""
+
+    output: Any = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ToolFailure:
+    """The tool failed with a reason."""
+
+    error: str
+    output: Any = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+#: Sum type for tool outcomes — pattern-match on the class, never on strings.
+ToolOutcome = Union[ToolSuccess, ToolFailure]
+
+
+@dataclass
 class ToolResult:
     """
     Result of a tool execution.
 
-    Attributes:
-        status: "success" or "error"
-        output: The output data from the tool
-        error: Error message if status is "error"
-        metadata: Additional metadata about the execution
+    Internally a sum type: `error is None` means success, so a result can
+    never be simultaneously "success" and carry an error, and `status` is
+    derived rather than stored. Construct via `ToolResult.success()` /
+    `ToolResult.failure()`, or read `.outcome` for union-style matching.
     """
-    status: str  # "success" | "error"
+
     output: Any = None
     error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
-        self.metadata["timestamp"] = datetime.utcnow().isoformat() + "Z"
+        self.metadata.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
 
-    @property
-    def is_success(self) -> bool:
-        return self.status == "success"
-
-    @property
-    def is_error(self) -> bool:
-        return self.status == "error"
+    # ── Constructors (the only sanctioned ways to build a result) ──
 
     @classmethod
     def success(cls, output: Any, **metadata) -> "ToolResult":
         """Create a successful result."""
-        return cls(status="success", output=output, metadata=metadata)
+        return cls(output=output, error=None, metadata=metadata)
 
     @classmethod
     def failure(cls, error: str, **metadata) -> "ToolResult":
         """Create a failed result."""
-        return cls(status="error", error=error, metadata=metadata)
+        if not isinstance(error, str) or not error:
+            error = "Unknown error"
+        return cls(output=None, error=error, metadata=metadata)
+
+    # ── Derived views ──
+
+    @property
+    def status(self) -> str:
+        """Derived: 'success' when there is no error, else 'error'."""
+        return "success" if self.error is None else "error"
+
+    @property
+    def is_success(self) -> bool:
+        return self.error is None
+
+    @property
+    def is_error(self) -> bool:
+        return self.error is not None
+
+    @property
+    def outcome(self) -> ToolOutcome:
+        """The union view: match with isinstance(outcome, ToolSuccess)."""
+        if self.error is None:
+            return ToolSuccess(output=self.output, metadata=self.metadata)
+        return ToolFailure(error=self.error, output=self.output, metadata=self.metadata)
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -164,4 +202,4 @@ class ToolContext:
         }
 
 
-__all__ = ["BaseTool", "ToolResult", "ToolContext"]
+__all__ = ["BaseTool", "ToolResult", "ToolOutcome", "ToolSuccess", "ToolFailure", "ToolContext"]

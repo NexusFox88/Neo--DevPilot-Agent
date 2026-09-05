@@ -3,7 +3,7 @@ Plan models for agent execution.
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -81,7 +81,7 @@ class Plan:
 
     # Metadata
     plan_id: str = field(default_factory=lambda: str(uuid4())[:12])
-    created_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     # Computed properties
     @property
@@ -128,7 +128,7 @@ class Plan:
             "total_steps": self.total_steps,
             "completed_steps": self.completed_steps,
             "has_high_risk_steps": self.has_high_risk_steps,
-            "created_at": self.created_at.isoformat() + "Z",
+            "created_at": self.created_at.isoformat(),
         }
 
     def add_step(

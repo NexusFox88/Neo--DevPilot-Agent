@@ -10,7 +10,7 @@ import platform
 import subprocess
 import sys
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 # Auto-install dependencies
 for pkg in ["websockets", "psutil"]:
@@ -160,17 +160,23 @@ class JarvisAgent:
             "platform": platform.system(),
             "cpu_percent": psutil.cpu_percent(),
             "memory_percent": psutil.virtual_memory().percent,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         await self._send(status)
-    async def execute(self, cmd, timeout=120):
+    async def execute(self, cmd, timeout=120, cwd=None):
         self.log(f"Running: {cmd[:60]}...")
+        # Defense in depth: the server canonicalizes agent commands, but
+        # this agent never trusts the channel blindly. Embedded control
+        # characters are refused outright.
+        if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
+            return {"success": False, "error": "Rejected: control characters in command", "stdout": "", "stderr": "", "exit_code": -1}
         try:
             proc = await asyncio.create_subprocess_shell(
                 cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                shell=True
+                shell=True,
+                cwd=cwd,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
             return {
@@ -632,7 +638,11 @@ class JarvisAgent:
                 await self._send({"type": "pong", "request_id": request_id})
 
             elif msg_type == "execute":
-                result = await self.execute(data.get("command", ""), data.get("timeout", 120))
+                result = await self.execute(
+                    data.get("command", ""),
+                    data.get("timeout", 120),
+                    cwd=data.get("cwd"),
+                )
                 result["type"] = "result"
                 result["request_id"] = request_id
                 await self._send(result)

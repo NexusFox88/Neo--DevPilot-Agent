@@ -3,7 +3,7 @@ Execution result models.
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -51,7 +51,7 @@ class ExecutionResult:
     error: str | None = None
 
     # Timing
-    started_at: datetime = field(default_factory=datetime.utcnow)
+    started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     completed_at: datetime | None = None
     duration_ms: int = 0
 
@@ -63,8 +63,8 @@ class ExecutionResult:
             "step_results": [r.to_dict() for r in self.step_results],
             "message": self.message,
             "error": self.error,
-            "started_at": self.started_at.isoformat() + "Z",
-            "completed_at": self.completed_at.isoformat() + "Z" if self.completed_at else None,
+            "started_at": self.started_at.isoformat(),
+            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "duration_ms": self.duration_ms,
         }
 
@@ -82,7 +82,7 @@ class ExecutionResult:
 
     def finalize(self):
         """Finalize the result with timing."""
-        self.completed_at = datetime.utcnow()
+        self.completed_at = datetime.now(timezone.utc)
         self.duration_ms = int((self.completed_at - self.started_at).total_seconds() * 1000)
 
     @classmethod

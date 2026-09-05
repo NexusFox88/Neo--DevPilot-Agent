@@ -37,6 +37,10 @@ class JulesRequest(BaseModel):
     repo: Optional[str] = None
     pairing_code: Optional[str] = None
     workspace_root: Optional[str] = None
+    assignee: Optional[str] = Field(
+        default="jules",
+        description="GitHub username to assign the issue to (set empty to skip assignment)",
+    )
 
 
 class JulesResponse(BaseModel):
@@ -163,6 +167,23 @@ async def claude_code_stream(request: ClaudeCodeRequest):
                     try:
                         evt = json.loads(line)
                     except json.JSONDecodeError:
+                        # Non-JSON lines are usually Claude Code's pre-stream warnings.
+                        # The most important one is the "workspace has not been trusted"
+                        # notice, which silently degrades Claude into no-tools mode.
+                        low = line.lower()
+                        if "not been trusted" in low or "has not been trusted" in low:
+                            yield _sse({
+                                "type": "error",
+                                "content": (
+                                    "Claude Code can't use tools here: this workspace hasn't been trusted. "
+                                    "On your laptop, either run `claude` once interactively in this folder and "
+                                    "accept the trust dialog, or set "
+                                    'projects["<workspace>"].hasTrustDialogAccepted = true in ~/.claude.json, '
+                                    "then retry."
+                                ),
+                            })
+                            yield "data: [DONE]\n\n"
+                            return
                         continue
 
                     evt_type = evt.get("type", "")
@@ -270,6 +291,36 @@ async def _cleanup_temp(registry, code: str, cmd: str):
         pass
 
 
+def _build_jules_issue_cmd(
+    repo: str, title_b64: str, body_b64: str, assignee: Optional[str], is_windows: bool
+) -> str:
+    """Build an OS-specific `gh issue create` command with an optional assignee.
+
+    Title/body are passed base64-encoded and decoded on the laptop to avoid any
+    shell-escaping issues. The assignee is omitted when None or empty.
+    """
+    if is_windows:
+        assignee_part = f" --assignee '{assignee}'" if assignee else ""
+        return (
+            "powershell -Command \""
+            f"$title = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{title_b64}')); "
+            f"$body = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{body_b64}')); "
+            f"gh issue create --repo '{repo}' --title $title --body $body{assignee_part}\""
+        )
+    assignee_part = f' --assignee "{assignee}"' if assignee else ""
+    return (
+        f'gh issue create --repo "{repo}" '
+        f'--title "$(echo {title_b64} | base64 -d)" '
+        f'--body "$(echo {body_b64} | base64 -d)"{assignee_part}'
+    )
+
+
+def _is_assignee_error(stderr: str) -> bool:
+    """Return True if stderr indicates an assignment/permission problem."""
+    low = (stderr or "").lower()
+    return any(s in low for s in ("assignee", "collaborator", "not a", "for 'jules'", "404", "validation failed"))
+
+
 @router.post("/project/ai/jules", response_model=JulesResponse)
 async def run_jules_agent(request: JulesRequest):
     """
@@ -338,27 +389,44 @@ async def run_jules_agent(request: JulesRequest):
         title_b64 = base64.b64encode(title.encode('utf-8')).decode('ascii')
         body_b64 = base64.b64encode(body.encode('utf-8')).decode('ascii')
 
-        # Build gh command based on OS
-        # Jules is a GitHub bot - assignee should match the bot's GitHub username
-        if is_windows:
-            # On Windows, use PowerShell to decode base64 and pass to gh
-            cmd = f'powershell -Command "$title = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'{title_b64}\')); $body = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'{body_b64}\')); gh issue create --repo \'{repo}\' --title $title --body $body --assignee \'jules\'"'
-        else:
-            # On Unix, use command substitution
-            cmd = f'gh issue create --repo "{repo}" --title "$(echo {title_b64} | base64 -d)" --body "$(echo {body_b64} | base64 -d)" --assignee "jules"'
+        assignee = (request.assignee or "jules").strip() or "jules"
 
+        # Try with the assignee first. GitHub only allows assigning collaborators,
+        # so if 'jules' isn't a collaborator (common), retry as a plain issue so the
+        # task is still captured instead of failing outright.
+        cmd = _build_jules_issue_cmd(repo, title_b64, body_b64, assignee, is_windows)
         try:
             result = await registry.send_command_to_agent(code, cmd, timeout=30)
         except Exception as e:
             clear_pairing_context(tokens)
             return JulesResponse(success=False, message=f"Failed to create issue: {e}")
 
-        clear_pairing_context(tokens)
-
         stdout = result.get("stdout", "").strip()
         stderr = result.get("stderr", "").strip()
+        exit_code = result.get("exit_code", 1)
 
-        if result.get("exit_code", 1) != 0:
+        fallback_note = ""
+        if exit_code != 0 and _is_assignee_error(stderr):
+            logger.warning("Jules assignee '%s' failed (%s); retrying without assignee", assignee, stderr[:160])
+            cmd_plain = _build_jules_issue_cmd(repo, title_b64, body_b64, None, is_windows)
+            try:
+                result = await registry.send_command_to_agent(code, cmd_plain, timeout=30)
+            except Exception as e:
+                clear_pairing_context(tokens)
+                return JulesResponse(success=False, message=f"Failed to create issue: {e}")
+
+            stdout = result.get("stdout", "").strip()
+            stderr = result.get("stderr", "").strip()
+            exit_code = result.get("exit_code", 1)
+            if exit_code == 0:
+                fallback_note = (
+                    f" (could not assign to '{assignee}' — created without assignee. "
+                    f"Install the Jules GitHub App or invite '{assignee}' as a collaborator.)"
+                )
+
+        clear_pairing_context(tokens)
+
+        if exit_code != 0:
             return JulesResponse(success=False, message=stderr or "Failed to create GitHub issue for Jules")
 
         issue_url = ""
@@ -372,7 +440,7 @@ async def run_jules_agent(request: JulesRequest):
 
         return JulesResponse(
             success=True,
-            message=f"Task dispatched to Jules",
+            message=f"Task dispatched to Jules{fallback_note}",
             issue_url=issue_url,
         )
 

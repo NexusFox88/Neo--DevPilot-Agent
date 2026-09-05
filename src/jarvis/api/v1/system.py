@@ -4,7 +4,7 @@ System API endpoints.
 Health checks, configuration, and system information.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
@@ -133,7 +133,7 @@ async def health_check(
     return HealthResponse(
         status=overall_status,
         version=__version__,
-        timestamp=datetime.utcnow().isoformat() + "Z",
+        timestamp=datetime.now(timezone.utc).isoformat(),
         checks=checks,
     )
 

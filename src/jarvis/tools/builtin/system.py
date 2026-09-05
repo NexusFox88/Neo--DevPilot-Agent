@@ -8,7 +8,7 @@ import asyncio
 import os
 import platform
 import shutil
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
 
@@ -306,7 +306,7 @@ class SystemInfoTool(BaseTool):
             "python_executable": sys.executable,
             "cwd": str(Path.cwd()),
             "pid": os.getpid(),
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
     async def _get_health_info(self) -> ToolResult:

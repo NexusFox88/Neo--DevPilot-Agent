@@ -1,32 +1,55 @@
 """
 Shell command execution tool.
 
-Provides secure command execution with allowlist validation.
+Security model (parse, don't validate):
+  1. The command is parsed by `assess_agent_command` into an argv —
+     shell metacharacters are rejected, the base command must be
+     allowlisted, and a leading `cd <dir> &&` becomes a structured cwd.
+  2. Execution uses subprocess WITHOUT a shell, on the parsed argv.
+     The executable is resolved via `shutil.which` so Windows `.cmd`
+     shims (npm, code, ...) are found safely.
+
+There is deliberately no `shell=True` path left in this file.
 """
 
 import asyncio
 import os
 import platform
-import shlex
+import shutil
 import subprocess
 from typing import ClassVar
 
 from jarvis.tools.base import BaseTool, ToolResult
 from jarvis.tools.registry import tool_registry
-from jarvis.core.constants import RiskLevel, COMMAND_ALLOWLIST, DEFAULT_COMMAND_TIMEOUT
-from jarvis.core.exceptions import CommandNotAllowedError
+from jarvis.core.constants import RiskLevel, DEFAULT_COMMAND_TIMEOUT
+from jarvis.core.logging import get_logger
+from jarvis.security.command_policy import assess_agent_command
+from jarvis.security.audit import audit_log
+
+logger = get_logger("jarvis.tools.shell")
 
 IS_WINDOWS = platform.system() == "Windows"
+PLATFORM = "windows" if IS_WINDOWS else "posix"
+
+# Extra PATH entries where Windows keeps tool shims (npm, code, git...).
+_EXTRA_PATH_DIRS = [
+    os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\bin"),
+    os.path.expandvars(r"%ProgramFiles%\Microsoft VS Code\bin"),
+    os.path.expandvars(r"%ProgramFiles%\Git\cmd"),
+    os.path.expandvars(r"%ProgramFiles%\nodejs"),
+    os.path.expandvars(r"%APPDATA%\npm"),
+]
 
 
 @tool_registry.register
 class RunCommandTool(BaseTool):
-    """Execute shell commands safely."""
+    """Execute a shell command (parsed, allowlisted, no shell interpreter)."""
 
     name: ClassVar[str] = "run_command"
     description: ClassVar[str] = (
-        "Execute a shell command. Supports common development tools like npm, pip, git, docker. "
-        "Commands are validated against an allowlist for security."
+        "Execute a shell command. One command per call — chaining (&, &&, |, ;) "
+        "is rejected; use the `cwd` parameter instead of cd. "
+        "Commands are parsed and validated against an allowlist."
     )
     risk_level: ClassVar[RiskLevel] = RiskLevel.MEDIUM
     timeout: ClassVar[int] = DEFAULT_COMMAND_TIMEOUT
@@ -36,7 +59,7 @@ class RunCommandTool(BaseTool):
         "properties": {
             "command": {
                 "type": "string",
-                "description": "The shell command to execute",
+                "description": "The command to execute, e.g. \"npm test\"",
             },
             "cwd": {
                 "type": "string",
@@ -48,56 +71,41 @@ class RunCommandTool(BaseTool):
                 "minimum": 1,
                 "maximum": 600,
             },
-            "shell": {
-                "type": "boolean",
-                "description": "Run through shell interpreter (default: true for Windows)",
-            },
         },
         "required": ["command"],
     }
 
-    # Extended allowlist with common dev tools
-    ALLOWLIST = COMMAND_ALLOWLIST | {
-        # Additional safe commands
-        "tree", "env", "set", "printenv",
-        "test", "jest", "pytest", "mocha", "vitest",
-        "eslint", "prettier", "tsc", "esbuild", "vite", "webpack",
-        "prisma", "drizzle",
-    }
-
-    # Patterns that indicate dangerous operations
-    DANGEROUS_PATTERNS = [
-        "rm -rf /", "rm -rf ~", "rm -rf .",
-        "del /s /q c:\\",
-        "format c:",
-        ":(){:|:&};:",  # Fork bomb
-        "> /dev/sda",
-        "mkfs.",
-        "dd if=",
-    ]
-
     async def execute(self, params: dict) -> ToolResult:
-        command = params["command"].strip()
-        cwd = params.get("cwd")
+        command = (params.get("command") or "").strip()
+        cwd_param = params.get("cwd")
         timeout = params.get("timeout", self.timeout)
-        shell = params.get("shell", IS_WINDOWS)
 
-        # Validate command
-        validation_error = self._validate_command(command)
-        if validation_error:
-            return ToolResult.failure(validation_error)
+        decision, parsed = assess_agent_command(command, PLATFORM)
+        if not decision.allowed or parsed is None:
+            audit_log("run_command_blocked", detail={"command": command, "reason": decision.reason}, success=False)
+            return ToolResult.failure(decision.reason or "Command not allowed")
 
-        # Prepare working directory
+        # Resolve the executable without a shell. `shutil.which` honors
+        # PATHEXT on Windows, so npm.cmd / code.cmd are found correctly.
+        resolved = self._resolve_executable(parsed.argv[0])
+        if resolved is None:
+            return ToolResult.failure(
+                f"Executable not found on PATH: {parsed.argv[0]}"
+            )
+
+        cwd = parsed.cwd or cwd_param
         if cwd:
             cwd = os.path.expanduser(cwd)
             if not os.path.isdir(cwd):
                 return ToolResult.failure(f"Directory not found: {cwd}")
 
-        self.logger.info(f"Executing: {command}")
+        argv = [resolved, *parsed.argv[1:]]
+        logger.info("Executing: %s (cwd=%s)", subprocess.list2cmdline(argv) if IS_WINDOWS else " ".join(argv), cwd)
+        audit_log("run_command_exec", detail={"argv": argv[:12], "cwd": cwd, "risk": decision.risk}, success=None)
 
         try:
             result = await asyncio.wait_for(
-                self._run_command(command, cwd, shell),
+                asyncio.to_thread(self._run_argv, argv, cwd),
                 timeout=timeout,
             )
             return result
@@ -108,64 +116,50 @@ class RunCommandTool(BaseTool):
                 timeout=timeout,
             )
         except Exception as e:
-            self.logger.exception(f"Command execution failed: {e}")
+            logger.exception("Command execution failed: %s", e)
             return ToolResult.failure(str(e), command=command)
 
-    def _validate_command(self, command: str) -> str | None:
-        """Validate command against security rules."""
-        # Check for dangerous patterns
-        cmd_lower = command.lower()
-        for pattern in self.DANGEROUS_PATTERNS:
-            if pattern in cmd_lower:
-                return f"Dangerous command pattern detected: {pattern}"
+    def _resolve_executable(self, name: str) -> str | None:
+        """Find the executable safely (no shell lookup)."""
+        if os.path.sep in name or (IS_WINDOWS and "/" in name):
+            # Explicit path — trust it only if it exists.
+            expanded = os.path.expanduser(name)
+            if os.path.isfile(expanded):
+                return expanded
+            return None
 
-        # Extract base command
-        parts = shlex.split(command, posix=not IS_WINDOWS) if not IS_WINDOWS else command.split()
-        if not parts:
-            return "Empty command"
+        hit = shutil.which(name)
+        if hit:
+            return hit
 
-        base_cmd = parts[0].lower()
-        # Remove path prefix if present
-        base_cmd = os.path.basename(base_cmd)
-        # Remove .exe/.cmd extension on Windows
-        if IS_WINDOWS:
-            for ext in (".exe", ".cmd", ".bat", ".ps1"):
-                if base_cmd.endswith(ext):
-                    base_cmd = base_cmd[:-len(ext)]
-
-        if base_cmd not in self.ALLOWLIST:
-            return f"Command '{base_cmd}' is not in the allowlist. Allowed: {', '.join(sorted(self.ALLOWLIST))}"
-
+        # Retry against the augmented PATH (VS Code bin, npm dir, ...).
+        path_value = os.environ.get("PATH", "")
+        for extra in _EXTRA_PATH_DIRS:
+            if os.path.isdir(extra) and extra not in path_value:
+                hit = shutil.which(name, path=os.pathsep.join([extra, path_value]))
+                if hit:
+                    return hit
         return None
 
-    async def _run_command(
-        self,
-        command: str,
-        cwd: str | None,
-        shell: bool,
-    ) -> ToolResult:
-        """Execute the command in a subprocess."""
-        env = self._get_env()
+    def _run_argv(self, argv: list[str], cwd: str | None) -> ToolResult:
+        """Run the parsed argv directly — never through a shell."""
+        env = os.environ.copy()
+        if IS_WINDOWS:
+            path_value = env.get("PATH", "")
+            for extra in _EXTRA_PATH_DIRS:
+                if os.path.isdir(extra) and extra not in path_value:
+                    path_value = f"{extra};{path_value}"
+            env["PATH"] = path_value
 
-        # Prepare command
-        if shell:
-            args = command
-        else:
-            args = shlex.split(command, posix=not IS_WINDOWS)
-
-        # Run in thread to avoid blocking
-        def run_sync():
-            return subprocess.run(
-                args,
-                capture_output=True,
-                text=True,
-                cwd=cwd,
-                shell=shell,
-                env=env,
-                stdin=subprocess.DEVNULL,
-            )
-
-        result = await asyncio.to_thread(run_sync)
+        result = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            shell=False,
+        )
 
         stdout = result.stdout.strip() if result.stdout else ""
         stderr = result.stderr.strip() if result.stderr else ""
@@ -176,33 +170,11 @@ class RunCommandTool(BaseTool):
                 exit_code=result.returncode,
                 stderr=stderr if stderr else None,
             )
-        else:
-            return ToolResult.failure(
-                stderr or stdout or f"Command failed with exit code {result.returncode}",
-                exit_code=result.returncode,
-                stdout=stdout,
-            )
-
-    def _get_env(self) -> dict[str, str]:
-        """Get environment with proper PATH."""
-        env = os.environ.copy()
-
-        if IS_WINDOWS:
-            # Add common tool paths
-            additional_paths = [
-                os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\bin"),
-                os.path.expandvars(r"%ProgramFiles%\Microsoft VS Code\bin"),
-                os.path.expandvars(r"%ProgramFiles%\Git\cmd"),
-                os.path.expandvars(r"%ProgramFiles%\nodejs"),
-                os.path.expandvars(r"%APPDATA%\npm"),
-            ]
-            current_path = env.get("PATH", "")
-            for p in additional_paths:
-                if os.path.exists(p) and p not in current_path:
-                    current_path = f"{p};{current_path}"
-            env["PATH"] = current_path
-
-        return env
+        return ToolResult.failure(
+            stderr or stdout or f"Command failed with exit code {result.returncode}",
+            exit_code=result.returncode,
+            stdout=stdout,
+        )
 
 
 __all__ = ["RunCommandTool"]

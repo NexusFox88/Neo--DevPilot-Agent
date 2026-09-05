@@ -8,7 +8,7 @@ Phone can then communicate with these agents.
 import asyncio
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Optional, Any
 from dataclasses import dataclass, field
 
@@ -20,6 +20,15 @@ logger = get_logger("jarvis.devices.agent_registry")
 def normalize_agent_device_id(device_id: str) -> str:
     """Pairing codes are case-insensitive; registry keys are always uppercased."""
     return (device_id or "").strip().upper()
+
+
+def is_agent_unavailable(response: Any) -> bool:
+    """Type-safe check for the offline sentinel in agent request responses.
+
+    `send_agent_request` marks offline/timeout outcomes with
+    `_offline: True`; this is the ONLY sanctioned way to test for it.
+    """
+    return bool(isinstance(response, dict) and response.get("_offline"))
 
 
 @dataclass
@@ -86,7 +95,7 @@ class AgentRegistry:
             device_id=did,
             hostname=hostname,
             platform=platform,
-            registered_at=datetime.utcnow().isoformat(),
+            registered_at=datetime.now(timezone.utc).isoformat(),
             websocket=websocket,
             status="online",
             session_token=token,
@@ -119,7 +128,7 @@ class AgentRegistry:
     def update_heartbeat(self, device_id: str) -> bool:
         agent = self.get_agent(device_id)
         if agent:
-            agent.last_heartbeat = datetime.utcnow().isoformat()
+            agent.last_heartbeat = datetime.now(timezone.utc).isoformat()
             return True
         return False
 

@@ -5,7 +5,7 @@ Implements the OODA (Observe, Orient, Decide, Act) loop pattern.
 """
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -183,7 +183,7 @@ class AgentLoop:
         """
         exec_context_early = context or {}
         task_id = str(exec_context_early.get("task_id") or "")[:12] or str(uuid4())[:12]
-        started_at = datetime.utcnow()
+        started_at = datetime.now(timezone.utc)
 
         self.logger.info(f"Task {task_id}: Starting execution of '{intent}'")
 
@@ -367,7 +367,8 @@ class AgentLoop:
         """
         Request user approval for high-risk steps.
 
-        Returns True if approved, False otherwise.
+        Returns True if approved, False otherwise. FAILS CLOSED: with no
+        approval callback registered, risky steps are declined, not run.
         """
         if self._on_approval_required:
             try:
@@ -376,10 +377,10 @@ class AgentLoop:
                 self.logger.warning(f"Approval callback failed: {e}")
                 return False
 
-        # No callback registered, auto-approve
-        # In production, this should probably default to False
-        self.logger.warning("No approval callback registered, auto-approving")
-        return True
+        self.logger.warning(
+            "No approval callback registered — declining high-risk plan by default"
+        )
+        return False
 
     async def execute_direct(
         self,

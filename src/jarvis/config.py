@@ -15,6 +15,10 @@ class Settings(BaseSettings):
 
     # API Settings
     api_key: str = Field(default="", description="API key for authentication")
+    require_api_key: bool = Field(
+        default=False,
+        description="Fail closed (503) when no API key is configured",
+    )
     api_host: str = Field(default="0.0.0.0", description="API host")
     api_port: int = Field(default=8000, description="API port")
     debug: bool = Field(default=False, description="Debug mode")
@@ -88,12 +92,21 @@ def get_settings() -> Settings:
     try:
         import json
         from pathlib import Path
+        from jarvis.core.logging import get_logger
         config_path = Path.home() / ".jarvis" / "llm_runtime.json"
         if config_path.exists():
             runtime = json.loads(config_path.read_text(encoding="utf-8"))
+            overrides = [
+                k for k, v in runtime.items()
+                if hasattr(s, k) and v is not None and getattr(s, k) != v
+            ]
             for k, v in runtime.items():
                 if hasattr(s, k) and v is not None:
                     setattr(s, k, v)
+            if overrides:
+                get_logger("jarvis.config").info(
+                    "Runtime overrides from %s: %s", config_path, ", ".join(overrides)
+                )
     except Exception:
         pass
     return s

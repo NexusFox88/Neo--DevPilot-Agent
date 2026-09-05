@@ -1,0 +1,306 @@
+"""
+Parse-based command policy — total functions over shell commands.
+
+Old approach (removed): an allowlist on the first whitespace token plus a
+blocklist of "dangerous patterns", while the raw string was handed to a
+shell. Any `git status & whoami` sailed through.
+
+New approach: a command from the LLM is UNTRUSTED INPUT. We parse it into
+an argv, validate the parsed structure, and only ever execute either the
+argv directly (no shell) or a canonical string WE rebuilt from the parsed
+parts. Anything we cannot represent safely is rejected with a reason the
+model can act on.
+
+Two trust levels:
+
+    assess_agent_command  LLM-generated  -> strict: argv-only, allowlist,
+                                            shell metacharacters rejected
+    assess_human_command  human-typed    -> terminal semantics kept, only
+                                            catastrophic patterns blocked
+
+Supported compound form (both levels): a single leading
+``cd <dir> && cmd`` / ``cd <dir> ; cmd`` is extracted into a structured
+cwd instead of being passed through to a shell.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+import subprocess
+from dataclasses import dataclass, field
+
+from jarvis.core.constants import COMMAND_ALLOWLIST
+from jarvis.core.logging import get_logger
+
+logger = get_logger("jarvis.security.command_policy")
+
+__all__ = [
+    "CommandDecision",
+    "AgentCommand",
+    "assess_agent_command",
+    "assess_human_command",
+    "canonicalize_for_shell",
+]
+
+
+# Extra safe commands beyond the base allowlist (single source of truth —
+# RunCommandTool imports this set, it no longer keeps its own copy).
+EXTRA_ALLOWED_COMMANDS = {
+    "tree", "env", "printenv",
+    "test", "jest", "pytest", "mocha", "vitest",
+    "eslint", "prettier", "tsc", "esbuild", "vite", "webpack",
+    "prisma", "drizzle",
+}
+
+AGENT_ALLOWED_COMMANDS = frozenset(
+    c.lower() for c in (COMMAND_ALLOWLIST | EXTRA_ALLOWED_COMMANDS)
+)
+
+# Interpreters are deliberately NOT allowlisted for agent commands: a
+# shell for the model is a bypass of this entire policy.
+_AGENT_DENIED_INTERPRETERS = {
+    "powershell", "pwsh", "powershell_ise", "cmd", "bash", "sh", "zsh",
+    "fish", "csh", "ksh", "wsl", "wmic", "schtasks", "at",
+}
+
+# Characters that enable injection in cmd.exe or POSIX shells. Quotes are
+# NOT in this set: they are consumed as token delimiters by the parser and
+# re-emitted only by our own canonicalizer.
+_METACHARS_COMMON = set("&|;<>()\n\r\x00")
+_METACHARS_WINDOWS = _METACHARS_COMMON | set("%!^")
+_METACHARS_POSIX = _METACHARS_COMMON | set("$`")
+_BACKSLASH = "\\"
+
+
+# Catastrophic patterns a human should get a typo-guard on (kept from the
+# old blocklist — for humans it is a guardrail, not the security boundary).
+_HUMAN_CATASTROPHIC = [
+    "rm -rf /", "rm -rf ~", "rm -rf /*",
+    "del /s /q c:\\",
+    "format c:",
+    "mkfs.",
+    "dd if=/dev/zero of=/dev/",
+    ":(){:|:&};:",
+    "> /dev/sda",
+]
+
+_CD_COMPOUND = re.compile(r"^\s*cd\s+(.+?)\s*(?:&&|;)\s*(.+)$", re.IGNORECASE | re.DOTALL)
+_QUOTED_TOKEN = re.compile(r'^(".*"|\' .*\')$', re.DOTALL)
+
+
+@dataclass(frozen=True)
+class CommandDecision:
+    """Outcome of a policy assessment. `canonical` is set when allowed."""
+
+    allowed: bool
+    risk: str  # low | medium | high | critical
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class AgentCommand:
+    """A fully parsed, safe representation of an agent command."""
+
+    argv: tuple[str, ...]
+    cwd: str | None = None
+    platform: str = field(default="windows")
+
+    @property
+    def base_command(self) -> str:
+        if not self.argv:
+            return ""
+        name = self.argv[0].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+        for ext in (".exe", ".cmd", ".bat", ".ps1"):
+            if name.endswith(ext):
+                name = name[: -len(ext)]
+        return name
+
+
+def canonicalize_for_shell(command: AgentCommand) -> str:
+    """Rebuild a shell string from a PARSED command — the only string we
+    ever send to a remote shell. Every part came through the parser, so
+    no untrusted characters survive unquoted."""
+    if command.platform == "windows":
+        line = subprocess.list2cmdline(list(command.argv))
+        if command.cwd:
+            line = f'cd /d {subprocess.list2cmdline([command.cwd])} && {line}'
+        return line
+    line = shlex.join(list(command.argv))
+    if command.cwd:
+        line = f"cd {shlex.join([command.cwd])} && {line}"
+    return line
+
+
+def _screen_characters(text: str, platform: str) -> str | None:
+    """Return a rejection reason if the text contains shell metacharacters."""
+    banned = _METACHARS_WINDOWS if platform == "windows" else _METACHARS_POSIX
+    for ch in banned:
+        if ch in text:
+            friendly = {
+                "&": "command chaining (&)",
+                "|": "pipes (|)",
+                ";": "command separators (;)",
+                "<": "input redirection (<)",
+                ">": "output redirection (>)",
+                "(": "subshell syntax ( )",
+                ")": "subshell syntax ( )",
+                "%": "variable expansion (%)",
+                "!": "delayed expansion (!)",
+                "^": "escape character (^)",
+                "$": "variable/command substitution ($)",
+                "`": "command substitution (`)",
+            }.get(ch, f"control character (U+{ord(ch):04X})")
+            return (
+                f"shell syntax is not allowed in agent commands: {friendly}. "
+                "Run one command per step; use tool flags instead of pipes, "
+                "and pass a working directory instead of cd."
+            )
+    return None
+
+
+def _strip_surrounding_quotes(token: str) -> str | None:
+    """Strip one pair of surrounding quotes; reject embedded quotes."""
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+        inner = token[1:-1]
+        if '"' in inner or "'" in inner:
+            return None
+        return inner
+    if '"' in token or "'" in token:
+        return None
+    return token
+
+
+def _parse_argv(command: str, platform: str) -> tuple[str, ...] | None:
+    """Parse a screened command string into argv, or None if unparseable."""
+    try:
+        if platform == "windows":
+            # posix=False keeps backslashes in Windows paths; quotes stay
+            # attached to tokens and are validated/stripped below.
+            tokens = shlex.split(command, posix=False)
+            argv = []
+            for token in tokens:
+                cleaned = _strip_surrounding_quotes(token)
+                if cleaned is None or cleaned == "":
+                    return None
+                argv.append(cleaned)
+            return tuple(argv) if argv else None
+        return tuple(shlex.split(command, posix=True)) or None
+    except ValueError:
+        return None
+
+
+def _extract_cd(command: str) -> tuple[str | None, str]:
+    """Split a leading `cd <dir> && cmd` into (cwd, rest)."""
+    match = _CD_COMPOUND.match(command)
+    if not match:
+        return None, command
+    cwd_raw = match.group(1).strip()
+    cwd = _strip_surrounding_quotes(cwd_raw) if cwd_raw[:1] in "\"'" else cwd_raw
+    if not cwd or '"' in cwd or "'" in cwd:
+        return None, command
+    return cwd, match.group(2).strip()
+
+
+def assess_agent_command(command: str, platform: str = "windows") -> tuple[CommandDecision, AgentCommand | None]:
+    """Strict assessment for LLM-generated commands.
+
+    Returns (decision, parsed). parsed is set iff allowed; the caller
+    executes either `parsed.argv` directly or `canonicalize_for_shell(parsed)`.
+    """
+    raw = (command or "").strip()
+    if not raw:
+        return CommandDecision(False, "low", "Empty command"), None
+
+    platform = "windows" if platform.startswith("win") else "posix"
+
+    cwd, rest = _extract_cd(raw)
+    if rest.strip().lower() in ("cd", "cd ."):
+        # bare cd with nothing else — nothing to execute
+        return CommandDecision(False, "low", "Nothing to run after cd"), None
+
+    # The cwd is spliced into a `cd ... && cmd` prefix by the
+    # canonicalizer — it must be screened too, or `cd a&b` injects.
+    if cwd:
+        banned = _METACHARS_WINDOWS if platform == "windows" else _METACHARS_POSIX
+        hit = sorted(set(cwd) & banned)
+        if hit:
+            return CommandDecision(
+                False, "high",
+                f"working directory contains shell metacharacters: {' '.join(hit)}",
+            ), None
+
+    reason = _screen_characters(rest, platform)
+    if reason:
+        return CommandDecision(False, "high", reason), None
+
+    argv = _parse_argv(rest, platform)
+    if not argv:
+        return CommandDecision(
+            False, "high",
+            "Command could not be parsed into arguments (check quoting).",
+        ), None
+
+    parsed = AgentCommand(argv=argv, cwd=cwd, platform=platform)
+    base = parsed.base_command
+
+    if base in _AGENT_DENIED_INTERPRETERS:
+        return CommandDecision(
+            False, "critical",
+            f"'{base}' runs an interpreter shell and is not allowed for agent "
+            "commands. Use the dedicated tools or an allowlisted program.",
+        ), None
+
+    if base not in AGENT_ALLOWED_COMMANDS:
+        return CommandDecision(
+            False, "high",
+            f"Command '{base}' is not in the allowlist. Allowed: "
+            f"{', '.join(sorted(AGENT_ALLOWED_COMMANDS))}",
+        ), None
+
+    risk = "medium" if _looks_mutating(parsed) else "low"
+    return CommandDecision(True, risk, None), parsed
+
+
+def _looks_mutating(parsed: AgentCommand) -> bool:
+    """Heuristic risk bump for clearly state-changing commands."""
+    base = parsed.base_command
+    mutating_flags_or_subcommands = {
+        "git": {"commit", "push", "pull", "merge", "rebase", "reset", "checkout", "revert", "clean", "rm", "add", "apply", "stash"},
+        "npm": {"install", "i", "uninstall", "publish", "link", "update"},
+        "pnpm": {"install", "i", "uninstall", "add", "remove", "publish", "update"},
+        "yarn": {"install", "add", "remove", "publish", "upgrade", "link"},
+        "pip": {"install", "uninstall", "download"},
+        "pip3": {"install", "uninstall", "download"},
+        "uv": {"add", "remove", "pip", "sync"},
+        "docker": {"run", "build", "rm", "rmi", "stop", "kill", "prune", "push", "pull", "system"},
+        "docker-compose": {"up", "down", "build", "restart"},
+    }
+    if base in mutating_flags_or_subcommands:
+        rest = (a.lower() for a in parsed.argv[1:])
+        if any(word in mutating_flags_or_subcommands[base] for word in rest):
+            return True
+    if base in {"curl", "wget"}:
+        return True  # network egress
+    return False
+
+
+def assess_human_command(command: str) -> CommandDecision:
+    """Assessment for commands a human typed on their own phone.
+
+    Humans get a terminal: shell semantics are theirs to use. We only
+    guard against catastrophic, almost-certainly-unintended patterns.
+    """
+    raw = (command or "").strip()
+    if not raw:
+        return CommandDecision(False, "low", "Empty command")
+
+    lowered = raw.lower()
+    for pattern in _HUMAN_CATASTROPHIC:
+        if pattern in lowered:
+            return CommandDecision(
+                False, "critical",
+                f"Blocked likely-typo destructive pattern: {pattern.strip()}",
+            )
+
+    return CommandDecision(True, "medium", None)

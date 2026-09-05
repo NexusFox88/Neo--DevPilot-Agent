@@ -166,6 +166,8 @@ def load_builtin_tools() -> None:
     from jarvis.tools.builtin import (
         shell,
         paired_shell,
+        paired_fs,
+        paired_system_info,
         file,
         git,
         vscode,

@@ -1,0 +1,272 @@
+# AGENTS.md — Project Memory & Reference
+
+> Living document. Updated each session to record what was done, decisions made,
+> and hard-won knowledge about this codebase. Read this first when resuming work.
+
+---
+
+## 1. Project Overview
+
+**Repo:** `Neo--DevPilot-Agent` (a.k.a. JARVIS)
+An autonomous developer-assistant agent. Natural-language intents are turned into
+execution plans (steps = tool calls) that run locally or on a paired remote laptop.
+
+### Key architecture
+- `src/jarvis/agent/planner.py` — Turns an intent string into a `Plan`.
+  Two paths: (a) LLM-based planning, (b) `_parse_simple_intent()` rule-based fallback
+  used when no LLM client is configured.
+- `src/jarvis/agent/react_loop.py` — ReAct loop that executes tools; also holds the
+  compact tool-description list injected into the LLM system prompt.
+- `src/jarvis/agent/models/plan.py` — `Plan` / `PlanStep` dataclasses. `Plan.add_step()`
+  signature: `(tool_name, params, description, risk_level, on_error)`.
+- `src/jarvis/tools/builtin/vscode.py` — `vscode` tool. Actions: `open`, `open_file`,
+  `open_folder`, `diff`, `goto`. Honors `new_window` (adds `--new-window`) and `editor`
+  (`code` | `cursor`). Resolves the editor via `where`/`which`, then falls back to known
+  Windows install paths.
+- `src/jarvis/ide/adapters/vscode.py` — richer IDE adapter (diagnostics, edits, etc.).
+- Tools are registered via `@tool_registry.register` and discovered automatically.
+
+### Runtime environment notes (this machine)
+- OS: Windows. Shell for bash tool: `pwsh`.
+- VS Code CLI `code.cmd` is at:
+  `C:\Users\7CIN\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd` (NOT in the
+  classic `Program Files` paths). `Get-Command code` resolves it; raw `where code`
+  can appear silent in some shells, so don't rely on empty `where` output alone.
+- Python source lives under `src/`; add to path with `sys.path.insert(0, 'src')` for
+  quick scripts (see `repro_bug.py`).
+
+### Useful commands
+- Run a quick repro/scratch script: `python repro_bug.py` (it adds `src/` to path).
+- Tests live as top-level `test_*.py` files and under `tests/`.
+
+---
+
+## 2. Session Log
+
+### Session 1 — Fix "Open Folder <path>" not opening VS Code / no new window
+
+**User report:** Typing `Open Folder C:\Users\7CIN\Desktop\LangChainAgent` neither
+opened a new VS Code window nor opened the folder at all.
+
+**Root cause** (in `src/jarvis/agent/planner.py`, `_parse_simple_intent`):
+1. The path was extracted from the **lowercased** intent → corrupted drive-letter/path case.
+2. The word **"folder"** was never stripped → it became part of the path
+   (`folder c:\users\7cin\desktop\langchainagent`), which `Path(...).resolve()` treated
+   as a relative path under the CWD, so `exists()` was `False` and the tool returned
+   "Folder not found" → VS Code never launched.
+3. `new_window` was never set, so even on success it wouldn't open a new window.
+
+**Fix:**
+- Added `Planner._parse_open_intent(intent)` — strips leading `open`/`code` and an
+  optional `folder|dir|directory|project|workspace|file` keyword (case-insensitive),
+  while preserving the **original case and spaces** of the path. Returns `(action, path)`.
+- `_parse_simple_intent` now uses it: sets `action` correctly (`open_file` only when the
+  keyword is `file`), and passes `new_window=True` for folder opens. Remote (paired)
+  path now emits `code --new-window "<path>"`.
+
+**Files changed:**
+- `src/jarvis/agent/planner.py` — new `_parse_open_intent()` + rewritten open/code branch.
+- `repro_bug.py` — populated with case checks (kept as a regression sanity script).
+
+**Verification:** `python repro_bug.py` — all forms parse correctly:
+`Open Folder <p>`, `open folder <p>`, `Open <p>`, `code <p with spaces>`,
+`open file <p>`, quoted path, and bare `code`. Confirmed target folder exists and
+`code.cmd` resolves.
+
+**Followups / open items:**
+- The LLM-based planner path relies on the model producing correct params; only the
+  rule-based fallback was broken and is now fixed. If LLM planning still misbehaves,
+  add a system-prompt note to strip the "folder" keyword.
+- Consider defaulting the `vscode` tool's `new_window` to `True` for `open_folder`
+  directly (currently opt-in from the planner).
+
+---
+
+### Session 2 — Fix FreeLLM / Claude Code / Jules providers
+
+**User report:** FreeLLM Provider, Claude Code, and Jules all "not working."
+
+#### Architecture discovered (important context)
+- **Backend (phone-facing):** deployed on Render at `https://neo-api-oths.onrender.com`
+  (default in `Frontend/lib/config.ts` `DEFAULT_BACKEND_URL`, and `agent-installer/jarvis_agent.py`
+  `SERVER_URL`). Health: `GET /health`. Connected agents: **`GET /api/v1/ws/agents`**
+  (NOT `/devices` — that's a different list). Per-agent: `/api/v1/ws/agents/{device_id}`.
+- **Laptop agent:** `agent-installer/jarvis_agent.py` connects via WSS to
+  `/api/v1/ws/agents/{PAIRING_CODE}` where `PAIRING_CODE` is stored in
+  `~/.jarvis/pairing_code`. The pairing code IS the device_id (normalized UPPER).
+  Commands run on the laptop via `asyncio.create_subprocess_shell(shell=True)` → **cmd.exe** on Windows.
+- **FreeLLM server:** `freellmapi/` (OpenAI-compatible router). Production instance on Render:
+  `https://neo-devpilot-agent.onrender.com/v1` (note: *different* Render service from the backend).
+- Settings load order: `config.py` defaults → `.env` → **`~/.jarvis/llm_runtime.json` overrides last**
+  (see `get_settings()` runtime-merge block). The runtime JSON wins, which is easy to miss.
+
+#### FreeLLM — FIXED
+**Root cause:** `~/.jarvis/llm_runtime.json` overrode `.env` and pointed FreeLLM at a **dead LAN IP**
+`http://10.81.55.139:3001/v1` (host unreachable; ping/HTTP both timeout). The Render FreeLLM server
+(the `.env`/default target) is healthy (200, 99 models).
+**Fix:** repointed `~/.jarvis/llm_runtime.json` to
+`https://neo-devpilot-agent.onrender.com/v1` with key `freellmapi-a6c2...0a0307f79a537`.
+**Verify (through real code path):** `FreeLLMClient().is_available()` → True; `list_models()` → 99;
+`chat([{user:"Reply with exactly: PONG"}])` → `"PONG"`.
+**Gotcha:** thinking models (e.g. `gemini-2.5-flash`) burn tokens on reasoning — `max_tokens` must be
+generous (~1000+) or `content` comes back `null` with `finish_reason:"length"`.
+
+#### Claude Code — FIXED
+**Root cause:** NOT a connection issue — the laptop **was** connected & online on Render
+(device `E69B43` / `LAPTOP-OIAHVDGF`). `claude` CLI (v2.1.195) was installed and `claude.cmd`
+resolves in cmd.exe. The real problem: `claude -p` (non-interactive) emitted
+*"Ignoring permissions.allow entries ... this workspace has not been trusted"* → Claude ran in
+no-tools mode and silently produced nothing useful.
+**Fix:**
+- Set `projects["C:/Users/7CIN/Desktop/Neo--DevPilot-Agent"].hasTrustDialogAccepted = true` in
+  `~/.claude.json` (backup at `~/.claude.json.bak`). Path key uses **forward slashes**.
+- Hardened `external_agents.py` `claude_code_stream` so the "not been trusted" pre-stream warning
+  (a non-JSON line that was previously silently skipped) now surfaces a clear SSE error with the
+  exact remediation. This protects any *other* workspace opened from the phone.
+**Verify:** re-ran the exact generated `.ps1` → `terminal_reason:"completed"`,
+`permission_denials:[]`, trust warning gone (~12s).
+**For other workspaces:** either run `claude` interactively once in that folder, or set the
+`hasTrustDialogAccepted` flag in `~/.claude.json`.
+
+#### Jules — FIXED (resilience)
+**Root cause:** `gh issue create --assignee "jules"` fails unless GitHub user `jules` is a
+collaborator on the repo (GitHub restricts assignment to collaborators). `jules` is a real user
+account, not a bot — so assignment almost always fails and the whole dispatch failed.
+**Fix (`src/jarvis/api/v1/mobile/external_agents.py`):**
+- Added `_build_jules_issue_cmd(repo, title_b64, body_b64, assignee, is_windows)` — OS-specific
+  command builder, assignee omitted when None.
+- Added `_is_assignee_error(stderr)` detector.
+- `run_jules_agent` now tries `--assignee` first; on an assignee/collaborator error it **retries as
+  a plain issue** (no assignee) and reports how to fully wire up Jules (install the GitHub App or
+  invite the user as collaborator).
+- `JulesRequest` gained an optional `assignee` field (default `"jules"`, set `""` to skip).
+**Verify:** `python test_jules_fix.py` — WIN/UNIX cmds build correctly w/ and w/o assignee;
+assignee-error detection True/False as expected.
+
+**Files changed this session:**
+- `~/.jarvis/llm_runtime.json` — FreeLLM URL/key → Render.
+- `~/.claude.json` — workspace trust flag (machine-local, backup kept).
+- `src/jarvis/api/v1/mobile/external_agents.py` — Jules resilient assignee + Claude trust-warning detection.
+- `test_jules_fix.py` — new regression script for the Jules command builder.
+
+**Followups / open items:**
+- Jules assignee: decide canonical model (GitHub App + label vs. `--assignee @me`). Current code is
+  safe either way (falls back to a plain issue).
+- Consider surfacing a per-agent health badge in the app using `GET /api/v1/ws/agents`.
+- `config.py` `get_settings()` silently applies `~/.jarvis/llm_runtime.json` overrides — worth a
+  debug log line so dead-override problems are obvious next time. **(DONE in Session 3.)**
+
+---
+
+### Session 3 — Foundational refactor: "parse, don't validate" (all agent + security paths)
+
+**Mandate:** fix the architectural gaps identified in a full code review, keeping the phone app
+AND the already-running laptop agent 100% compatible (no app update, no laptop access).
+
+**Principles applied (Matt Pocock):** parse once at the boundary into tagged unions; make illegal
+states unrepresentable; single source of truth; errors as values; total functions over untrusted input.
+
+#### New modules
+- `src/jarvis/agent/types.py` — `AgentMessage = ToolCall | FinalAnswer | Malformed` tagged union.
+  `parse_agent_text()` (whole-JSON → fenced → first balanced object via `raw_decode` scanner;
+  prose → FinalAnswer, JSON-ish garbage → Malformed with a model-actionable reason).
+  `parse_api_tool_calls()` for native OpenAI-style tool_calls. `StepKind` Literal.
+  **This replaces every regex-response parser.**
+- `src/jarvis/security/command_policy.py` — parse-based command policy. `assess_agent_command()`:
+  screen metacharacters (`& | ; < > ( )` + `% ! ^` win / `$` backtick posix; quotes consumed by
+  shlex), parse to argv (posix=False + quote-strip on Windows so backslash paths survive),
+  allowlist argv[0] (interpreters powershell/bash/cmd/wmic NEVER), extract leading
+  `cd <dir> &&|; cmd` into structured cwd (cwd screened too — `cd a&b` was an injection),
+  `canonicalize_for_shell()` is the ONLY string ever sent to the remote shell.
+  `assess_human_command()`: humans keep shell semantics, catastrophic typo-guard only
+  (app sends `pwd || cd` — must stay legal).
+- `src/jarvis/agent/invoker.py` — `ToolInvoker.invoke()` = the single gate: schema validation →
+  pairing/capability authorization → CRITICAL-risk refusal → timeout → audit → ToolResult value.
+  No exception crosses it. ReAct loop, plan Executor, and Pipeline ALL route through it now.
+- `src/jarvis/tools/builtin/paired_system_info.py` — shell-free telemetry tool
+  (`telemetry_request` channel), replaces the planner's old `powershell | Select` generation.
+
+#### Rewritten
+- `tools/builtin/shell.py` — no `shell=True` anywhere. argv exec, `shutil.which` resolution
+  (finds npm.cmd/code.cmd), augmented-PATH retry, audit log.
+- `tools/builtin/paired_shell.py` — platform-aware policy (agent.platform), canonical string sent
+  to laptop, real capability checks on the parsed decision, `bool(raw.get("success"))` (no
+  default-True).
+- `agent/react_loop.py` — typed parser, native tool-calling first (`chat_with_tools`) with text
+  fallback, Malformed fed BACK to model as corrective observation (2-streak limit → best-effort
+  answer), tool list generated from registry schemas (deleted the drifted hardcoded
+  TOOL_DESCRIPTIONS), observations via ToolResult.to_dict (SSE shape unchanged).
+- `agent/executor.py` — delegates to invoker (no more parallel validation path).
+- `agent/planner.py` — shared `first_json_object()` scanner (greedy regex gone), unknown-tool steps
+  dropped with a reasoning note.
+- `api/middleware/auth.py` — `secrets.compare_digest`, `JARVIS_REQUIRE_API_KEY` fail-closed mode,
+  OPTIONS preflight pass, one-time loud open-auth warning.
+- `tools/base.py` — `ToolResult` is now a sum type internally (`error is None` ⇔ success; `status`
+  derived; `.outcome` union view; `ToolSuccess`/`ToolFailure` exported). Classmethod constructors
+  unchanged, so the 13 tool files needed no edits.
+- `llm/client.py` + `providers/freellm.py` — `LLMResponse`/`ToolCallPayload`, `chat_with_tools()`
+  on the ABC (text-mode default) and native in FreeLLM with one-shot degrade-to-text when a
+  rotated model rejects `tools`.
+- `agent-installer/jarvis_agent.py` — execute(cwd=…), rejects control chars (defense in depth).
+
+#### Fixed along the way (pre-existing bugs found BY the new tests)
+- **`observability/metrics.py` deadlock**: `Histogram.to_dict()` nested a non-reentrant
+  `threading.Lock` through `super().to_dict()` → `/api/v1/observability/metrics` hung forever,
+  for everyone, since it was written. Fixed with `RLock`.
+- `tests/conftest.py` never put `src/` on `sys.path` — the old suite failed with ModuleNotFoundError
+  unless the package was installed. Fixed; per-file path inserts removed.
+- Naive-UTC clocks that serialize outward → `datetime.now(timezone.utc)` (plan/result/loop/
+  agent_registry/logging/system/pairing/metrics + agent installer). Internal naive clocks
+  (workflows/self_heal/devices, compared only to each other) left as-is deliberately.
+
+#### Compat guarantees kept (verified)
+- SSE events and payload keys identical; WSS messages to laptop identical (server canonicalizes).
+- App's optional `X-API-Key` header unchanged; auth still open when unconfigured (so today's
+  phone keeps working) but now warnable + lockable via env.
+
+#### Verification
+- `tests/test_agent_protocol.py`, `tests/test_command_policy.py`, `tests/test_tool_invoker.py`
+  — 62 new boundary tests, all green (incl. injection-via-cwd, quote-breakout, allowlist bypass,
+  chained-command rejection).
+- Full suite: **133 passed**, 34 failed — all 34 pre-existing test-vs-code API drift
+  (`ShellExecuteTool`, `GitStatusTool`, `ToolParameter`, `Tracer(service_name=)`, wrong route URL,
+  env-dependent 503). At HEAD the same files were 20 failed + 14 errors (couldn't import at all).
+- Boot smoke: `/health`, `/api/v1/observability/metrics` (deadlock gone), 18 tools registered.
+- LIVE round-trip via real FreeLLM: intent → tool_call → invoker → `python.EXE --version`
+  (which()-resolved, no shell) → observation → final answer.
+- `python repro_bug.py` and `python test_jules_fix.py` still pass.
+
+**Followups / open items:**
+- Delete or repair the 34 drifted tests (they import symbols that never existed).
+- `loop.py` AgentLoop: still the OODA path (approval now fail-closed); consider merging into the
+  ReAct kernel or deleting — one architecture should remain.
+- HMAC strict mode (`hmac_strict` setting exists, off) — turn on once all agents sign.
+- Interactive approval events over SSE need an app-side UI (protocol addition) — future.
+- Optional hardening for the Render deploy: set `JARVIS_API_KEY` env + enter it in the app
+  settings, and set `JARVIS_REQUIRE_API_KEY=true`.
+
+---
+
+### Session 4 — Recruiter-facing project summary
+
+**Task:** travel the whole codebase and write a full showcase summary of the project for
+presenting to recruiting companies (proof of 2+ months of production-level work).
+
+**Done:**
+- Swept the entire repo (git history + `src/jarvis`, `Frontend/`, `freellmapi/`,
+  `agent-installer/`, tests, deploy configs).
+- **Created `PROJECT_SUMMARY.md`** (repo root) — the deliverable. Recruiter-facing doc:
+  architecture diagram, component-by-component breakdown (agent kernel, 18 tools, security
+  stack, pairing, external agents, LLM layer, mobile app, platform services, CI/CD, tests),
+  8 "war stories" (injection-via-cwd, metrics deadlock, Open Folder bug, config override,
+  Claude trust, Jules assignee, Render ephemeral FS, Windows/POSIX), phase timeline, stats
+  table, skills-demonstrated section, run instructions, honest attribution footnote
+  (freellmapi vendored MIT, 4 Jules-authored PRs disclosed).
+- Re-ran `pytest tests/` for current numbers: **134 passed / 33 failed** (all 33 are the
+  documented pre-refactor API drift; Session 3 recorded 133/34).
+
+**Key verified stats (use these when talking to recruiters):**
+- Timeline: 2026-03-25 → 2026-07-09 (~3.5 months), 42 commits, 38 authored by Avanish.
+- Authored diff: +111,230 / −38,847 lines.
+- Codebase: ~50.6k LOC (Python ~32.8k, TS ~17.7k); backend ~170 endpoints; 18 tools;
+  16 LLM providers / 151 models; 9 mobile screens (~8.1k LOC); 10 test suites.

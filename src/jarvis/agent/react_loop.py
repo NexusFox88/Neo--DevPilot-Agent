@@ -4,22 +4,51 @@ ReAct Agent Loop — Reasoning + Acting with tool calling.
 Implements an iterative agent loop where the LLM decides at each step
 whether to call a tool or produce a final answer. Streams steps as they
 happen for real-time UI feedback.
+
+Design rules (parse, don't validate):
+  - The LLM is an external system. Responses are parsed ONCE into the
+    AgentMessage union (agent.types) — either via native tool_calls when
+    the provider supports them, or via the typed text parser otherwise.
+  - Malformed protocol output is fed BACK to the model as an observation
+    so it can correct itself; it is never silently treated as an answer.
+  - Every tool execution goes through ToolInvoker: schema validation,
+    capability check, risk policy, audit log, timeout.
+  - Tool descriptions are generated from the registry schemas — there is
+    no hand-maintained copy to drift.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Optional
 
+from jarvis.agent.invoker import ToolInvoker
+from jarvis.agent.types import (
+    AgentMessage,
+    FinalAnswer,
+    Malformed,
+    StepKind,
+    ToolCall,
+    assert_never,
+    parse_agent_text,
+    parse_api_tool_calls,
+)
 from jarvis.core.logging import get_logger
 from jarvis.tools.registry import ToolRegistry, tool_registry
 
 logger = get_logger("jarvis.agent.react_loop")
+
+#: Observations are truncated to keep context bounded; the tool_result
+#: event itself still carries the full payload for the UI.
+MAX_OBSERVATION_CHARS = 8000
+
+#: Consecutive malformed responses tolerated before giving up on the
+#: protocol and treating the text as a best-effort answer.
+MAX_MALFORMED_STREAK = 2
 
 
 def _infer_home_dir(workspace_root: str) -> str | None:
@@ -38,10 +67,10 @@ def _infer_home_dir(workspace_root: str) -> str | None:
 
 @dataclass
 class AgentStep:
-    """One step in the ReAct loop."""
+    """One step in the ReAct loop. `type` is a closed set (StepKind)."""
 
     step_number: int
-    type: str  # thinking, tool_call, tool_result, final_answer, error
+    type: StepKind  # thinking, tool_call, tool_result, final_answer, error
     content: str = ""
     tool_name: Optional[str] = None
     tool_args: Optional[dict] = None
@@ -78,10 +107,11 @@ Final answer: {{"action": "final_answer", "answer": "<text>"}}
 
 ## Critical Rules:
 1. To read/write/list files → MUST call the tool. Never say "done" without tool_call first.
-2. To run commands → MUST call run_command. Never fabricate output.
+2. To run commands → MUST call run_command (or run_paired_command on the paired laptop). Never fabricate output.
 3. Use FULL ABSOLUTE paths (from workspace root below).
-4. After tool_result, decide: need more → another tool_call, OR ready → final_answer.
-5. Max {max_steps} tool calls.
+4. One command per run_command call — chaining (&, |, ;, &&) is rejected. Use flags like --max-count instead of pipes.
+5. After tool_result, decide: need more → another tool_call, OR ready → final_answer.
+6. Max {max_steps} tool calls.
 """
 
 
@@ -104,6 +134,8 @@ class ReactAgentLoop:
         self.registry = registry or tool_registry
         self.max_steps = max_steps
         self.step_timeout = step_timeout
+        self.invoker = ToolInvoker(self.registry)
+        self._tools_payload = self.registry.get_schemas_for_llm()
 
     def _build_system_prompt(self, context: dict[str, Any] | None = None) -> str:
         """Build system prompt with compact tool list and optional workspace context."""
@@ -152,34 +184,21 @@ class ReactAgentLoop:
         return prompt
 
     def _build_compact_tools(self) -> str:
-        """Build compact tool descriptions for the system prompt."""
-        TOOL_DESCRIPTIONS = {
-            "read_file": "read_file(path, start_line?, max_lines?) — read file content",
-            "write_file": "write_file(path, content, mode='write'|'append') — write/create file",
-            "list_directory": "list_directory(path, recursive?, pattern?) — list files in dir",
-            "run_command": "run_command(command, cwd?) — run shell command",
-            "git": "git(operation='status'|'diff'|'log'|'commit'|'push'|'pull'|'branch'|'checkout', message?, branch?) — git operations",
-            "paired_read_file": "paired_read_file(path) — read file on paired laptop",
-            "paired_write_file": "paired_write_file(path, content) — write file on paired laptop",
-            "paired_list_directory": "paired_list_directory(path) — list files on paired laptop",
-            "run_paired_command": "run_paired_command(command) — run command on paired laptop",
-            "vscode": "vscode(action='open_folder'|'open_file', path) — open in VS Code",
-        }
+        """Build compact tool descriptions FROM THE REGISTRY SCHEMAS.
+
+        Single source of truth: whatever is registered is what the model
+        sees — a hand-maintained copy drifts (and had drifted).
+        """
         lines = []
-        for name in self.registry.list_tools():
-            if name in TOOL_DESCRIPTIONS:
-                lines.append(f"- {TOOL_DESCRIPTIONS[name]}")
-            else:
-                tool = self.registry.get(name)
-                desc = getattr(tool, 'description', name)[:60] if tool else name
-                schema = self.registry.get_schemas_for_llm()
-                params = ""
-                for s in schema:
-                    if s.get("name") == name:
-                        props = s.get("parameters", {}).get("properties", {})
-                        params = ", ".join(props.keys())
-                        break
-                lines.append(f"- {name}({params}) — {desc}")
+        for tool in self.registry.get_all():
+            props = tool.schema.get("properties", {})
+            required = set(tool.schema.get("required", []))
+            params = ", ".join(
+                f"{name}?" if name not in required else name
+                for name in props
+            )
+            desc = (tool.description or "").split(". ")[0]
+            lines.append(f"- {tool.name}({params}) — {desc}")
         return "\n".join(lines)
 
     async def run(
@@ -199,10 +218,12 @@ class ReactAgentLoop:
         context = context or {}
         system_prompt = self._build_system_prompt(context)
 
-        messages = []
+        messages: list[dict[str, str]] = []
         if history:
             messages.extend(history[-10:])
         messages.append({"role": "user", "content": user_message})
+
+        malformed_streak = 0
 
         for step_num in range(1, self.max_steps + 1):
             step_start = time.time()
@@ -214,14 +235,14 @@ class ReactAgentLoop:
             )
 
             try:
-                response = await asyncio.wait_for(
-                    self.llm_client.chat(messages=messages, system=system_prompt),
+                response_text, native_response = await asyncio.wait_for(
+                    self._chat(messages, system_prompt),
                     timeout=self.step_timeout,
                 )
                 # Retry once if empty (some models in rotation return empty)
-                if not response or not response.strip():
-                    response = await asyncio.wait_for(
-                        self.llm_client.chat(messages=messages, system=system_prompt),
+                if not response_text and native_response is None:
+                    response_text, native_response = await asyncio.wait_for(
+                        self._chat(messages, system_prompt),
                         timeout=self.step_timeout,
                     )
             except asyncio.TimeoutError:
@@ -241,68 +262,125 @@ class ReactAgentLoop:
                 )
                 return
 
-            # Skip empty responses (model rotation can return empty)
-            if not response or not response.strip():
+            if not response_text and native_response is None:
                 continue
 
-            action_type, data = self._parse_llm_output(response)
+            message = self._parse(response_text, native_response)
 
-            if action_type == "final_answer":
-                answer = data.get("answer", response)
-                yield AgentStep(
-                    step_number=step_num,
-                    type="final_answer",
-                    content=answer,
-                    duration_ms=int((time.time() - step_start) * 1000),
-                )
-                return
-
-            if action_type == "tool_call":
-                tool_name = data.get("tool", "")
-                tool_args = data.get("args", {})
-
+            if isinstance(message, ToolCall):
+                malformed_streak = 0
                 yield AgentStep(
                     step_number=step_num,
                     type="tool_call",
-                    tool_name=tool_name,
-                    tool_args=tool_args,
+                    tool_name=message.tool,
+                    tool_args=message.args,
                 )
 
-                tool_result = await self._execute_tool(tool_name, tool_args, context)
+                result = await self.invoker.invoke(
+                    message.tool,
+                    message.args,
+                    timeout=self.step_timeout,
+                )
                 elapsed = int((time.time() - step_start) * 1000)
 
                 yield AgentStep(
                     step_number=step_num,
                     type="tool_result",
-                    tool_name=tool_name,
-                    tool_result=tool_result,
+                    tool_name=message.tool,
+                    tool_result=result.to_dict(),
                     duration_ms=elapsed,
                 )
 
-                messages.append({"role": "assistant", "content": response})
-                observation = json.dumps(tool_result, default=str, ensure_ascii=False)
-                if len(observation) > 8000:
-                    observation = observation[:8000] + "\n... (truncated)"
+                messages.append({
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"action": "tool_call", "tool": message.tool, "args": message.args}
+                    ),
+                })
+                observation = json.dumps(result.to_dict(), default=str, ensure_ascii=False)
+                if len(observation) > MAX_OBSERVATION_CHARS:
+                    observation = observation[:MAX_OBSERVATION_CHARS] + "\n... (truncated)"
                 messages.append({
                     "role": "user",
-                    "content": f"Tool '{tool_name}' returned:\n{observation}",
+                    "content": f"Tool '{message.tool}' returned:\n{observation}",
                 })
                 continue
 
-            # Fallback: treat as final answer if we can't parse
-            yield AgentStep(
-                step_number=step_num,
-                type="final_answer",
-                content=response,
-                duration_ms=int((time.time() - step_start) * 1000),
-            )
-            return
+            if isinstance(message, FinalAnswer):
+                yield AgentStep(
+                    step_number=step_num,
+                    type="final_answer",
+                    content=message.answer,
+                    duration_ms=int((time.time() - step_start) * 1000),
+                )
+                return
+
+            if isinstance(message, Malformed):
+                malformed_streak += 1
+                if malformed_streak >= MAX_MALFORMED_STREAK:
+                    # The model cannot speak the protocol; surface its text
+                    # rather than looping forever.
+                    yield AgentStep(
+                        step_number=step_num,
+                        type="final_answer",
+                        content=message.raw.strip() or "I could not complete that request.",
+                        duration_ms=int((time.time() - step_start) * 1000),
+                    )
+                    return
+                # Corrective observation: tell the model exactly what was
+                # wrong so the next attempt can fix it.
+                messages.append({"role": "assistant", "content": message.raw[:2000]})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "Your previous response was not valid JSON for this protocol. "
+                        f"Reason: {message.reason}. Respond with ONLY one JSON object: "
+                        '{{"action": "tool_call", "tool": "...", "args": {{...}}}} or '
+                        '{{"action": "final_answer", "answer": "..."}}'
+                    ),
+                })
+                continue
+
+            assert_never(message)  # exhaustiveness: union is closed
 
         yield AgentStep(
             step_number=self.max_steps,
             type="error",
             content=f"Reached maximum of {self.max_steps} steps without a final answer. Here's what I found so far based on the tool results above.",
         )
+
+    async def _chat(
+        self, messages: list[dict[str, str]], system: str
+    ) -> tuple[str, object | None]:
+        """One LLM turn as (text, native_response_or_None).
+
+        Prefers native tool calling when the client supports it; the
+        typed parser handles both shapes afterwards. An empty string with
+        a non-None native_response means "tool_calls present, parse them".
+        """
+        chat_with_tools = getattr(self.llm_client, "chat_with_tools", None)
+        if callable(chat_with_tools) and self._tools_payload:
+            response = await chat_with_tools(
+                messages=messages,
+                system=system,
+                tools=self._tools_payload,
+            )
+            if getattr(response, "tool_calls", None):
+                return "", response
+            return response.content or "", None
+        return await self.llm_client.chat(messages=messages, system=system), None
+
+    def _parse(self, response_text: str, native_response: object | None) -> AgentMessage:
+        """Parse one LLM turn into the AgentMessage union."""
+        if native_response is not None and getattr(native_response, "tool_calls", None):
+            message = parse_api_tool_calls({"tool_calls": [
+                {"id": tc.id, "function": {"name": tc.name, "arguments": tc.arguments}}
+                for tc in native_response.tool_calls
+            ]})
+            if isinstance(message, (ToolCall, Malformed)):
+                return message
+            # FinalAnswer fallback → parse the content text below.
+        return parse_agent_text(response_text)
 
     async def run_to_completion(
         self,
@@ -318,70 +396,6 @@ class ReactAgentLoop:
             elif step.type == "error":
                 final = f"Error: {step.content}"
         return final or "No response generated."
-
-    def _parse_llm_output(self, text: str) -> tuple[str, dict]:
-        """Parse LLM output into (action_type, data)."""
-        text = text.strip()
-
-        # Try direct JSON parse first
-        try:
-            data = json.loads(text)
-            action = data.get("action")
-            if action in ("tool_call", "final_answer"):
-                return action, data
-        except (json.JSONDecodeError, TypeError):
-            pass
-
-        # Extract JSON from markdown code blocks
-        code_block = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", text)
-        if code_block:
-            try:
-                data = json.loads(code_block.group(1))
-                action = data.get("action")
-                if action in ("tool_call", "final_answer"):
-                    return action, data
-            except (json.JSONDecodeError, TypeError):
-                pass
-
-        # Try to find any JSON object in the text
-        json_match = re.search(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", text)
-        if json_match:
-            try:
-                data = json.loads(json_match.group())
-                action = data.get("action")
-                if action in ("tool_call", "final_answer"):
-                    return action, data
-            except (json.JSONDecodeError, TypeError):
-                pass
-
-        # Fallback: treat the whole text as a final answer
-        return "final_answer", {"answer": text}
-
-    async def _execute_tool(
-        self, tool_name: str, tool_args: dict, context: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Execute a tool and return structured result."""
-        if not self.registry.has(tool_name):
-            available = self.registry.list_tools()
-            return {"status": "error", "error": f"Tool '{tool_name}' not found. Available tools: {available}"}
-
-        tool = self.registry.get(tool_name)
-
-        try:
-            result = await asyncio.wait_for(
-                tool.execute(tool_args),
-                timeout=self.step_timeout,
-            )
-            return {
-                "status": result.status,
-                "output": result.output,
-                "error": result.error,
-            }
-        except asyncio.TimeoutError:
-            return {"status": "error", "error": f"Tool '{tool_name}' timed out after {self.step_timeout}s"}
-        except Exception as e:
-            logger.warning("Tool execution error: %s(%s) -> %s", tool_name, tool_args, e)
-            return {"status": "error", "error": str(e)}
 
 
 __all__ = ["ReactAgentLoop", "AgentStep"]
