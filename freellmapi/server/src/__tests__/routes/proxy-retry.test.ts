@@ -52,6 +52,14 @@ describe('isRetryableError', () => {
       expect(isRetryableError(new Error('GitHub Models API error 401: Unauthorized'))).toBe(true);
     });
 
+    it('402 billing-demand errors ARE retryable (free tier demanding a payment method)', () => {
+      expect(isRetryableError(new Error('402 Payment Required'))).toBe(true);
+      expect(isRetryableError(
+        new Error('SambaNova API error 402: A payment method is required. Add one at https://cloud.sambanova.ai/plans/billing to continue.'),
+      )).toBe(true);
+      expect(isRetryableError(new Error('Payment method is required'))).toBe(true);
+    });
+
     it('400 validation errors are NOT retryable (unless api error 400)', () => {
       expect(isRetryableError(new Error('400 Bad Request'))).toBe(false);
     });

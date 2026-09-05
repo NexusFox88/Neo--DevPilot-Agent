@@ -254,13 +254,23 @@ class ReactAgentLoop:
                 )
                 return
             except Exception as e:
-                yield AgentStep(
-                    step_number=step_num,
-                    type="error",
-                    content=f"LLM error: {e}",
-                    duration_ms=int((time.time() - step_start) * 1000),
-                )
-                return
+                # Free-tier rotation can land on a dead provider (402
+                # billing, 401, 5xx). One retry usually rotates to a
+                # healthy one — only give up if it fails twice.
+                logger.warning("LLM turn failed (%s); retrying once", e)
+                try:
+                    response_text, native_response = await asyncio.wait_for(
+                        self._chat(messages, system_prompt),
+                        timeout=self.step_timeout,
+                    )
+                except Exception as e2:
+                    yield AgentStep(
+                        step_number=step_num,
+                        type="error",
+                        content=f"LLM error: {e2}",
+                        duration_ms=int((time.time() - step_start) * 1000),
+                    )
+                    return
 
             if not response_text and native_response is None:
                 continue

@@ -216,6 +216,10 @@ export function isRetryableError(err: any): boolean {
     // This is critical for multi-provider setups where one key dies but others work.
     || msg.includes('401') || msg.includes('unauthorized')
     || msg.includes('403') || msg.includes('forbidden')
+    // 402: free-tier provider demanding billing (e.g. SambaNova "a payment
+    // method is required"). Dead end for THIS provider — rotate to the next.
+    || msg.includes('402') || msg.includes('payment method is required')
+    || msg.includes('payment required') || msg.includes('billing')
     // 413: this model's payload limit is too small for the request, but another
     // provider in the fallback chain may have a larger limit. Same reasoning as 503.
     || msg.includes('413') || msg.includes('payload too large') || msg.includes('request body too large')
