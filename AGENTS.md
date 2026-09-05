@@ -270,3 +270,32 @@ presenting to recruiting companies (proof of 2+ months of production-level work)
 - Authored diff: +111,230 / −38,847 lines.
 - Codebase: ~50.6k LOC (Python ~32.8k, TS ~17.7k); backend ~170 endpoints; 18 tools;
   16 LLM providers / 151 models; 9 mobile screens (~8.1k LOC); 10 test suites.
+
+---
+
+### Session 5 — Fix "path does not exist" in IDE chat (paired FS resolver probed the wrong filesystem)
+
+**User report:** IDE screen → opened `Desktop\Model Usage Track` (listing works) → starting chat
+answers "the path does not exist, verify path and try again" although the path is correct.
+
+**Root cause (`src/jarvis/tools/builtin/paired_path.py`):** `resolve_paired_path` ran ON THE RENDER
+SERVER but validated the path against the SERVER's filesystem: `root.is_dir()` /
+`Path.resolve()` on the laptop's Windows path inside the Linux container → always False →
+every `paired_read_file` / `paired_list_directory` / `paired_write_file` call returned
+"Workspace root is not a directory: C:\Users\...\Model Usage Track" → the model, seeing every
+tool fail, told the user the (correct) path didn't exist. The IDE file explorer was unaffected
+because `/ws/agents/{id}/fs/*` endpoints pass paths straight to the laptop agent.
+
+**Fix — make the resolver purely lexical:** ntpath/posixpath grammars chosen by the path's shape
+(drive letter / UNC vs leading slash), no filesystem probes at all, `~` passes through (the
+LAPTOP expands its own home), workspace containment enforced after lexical `..`-collapsing
+(case-insensitive for Windows paths), blocked system prefixes unchanged, prefix-collision guard
+(`Model Usage Track Secrets` is NOT inside `Model Usage Track`). Existence is the laptop
+agent's authority. Deployable server-side only — no laptop update.
+
+**Verify:** `tests/test_paired_path.py` — 16 tests incl. the exact reported path, `..` escapes,
+cross-grammar absolutes, case differences, forward-slash roots; green on any host OS by
+construction. 78 boundary tests green total; boot smoke OK.
+
+**Rule recorded:** server-side code must NEVER probe the local filesystem to validate a
+paired-laptop path — the two filesystems are different worlds. Lexical checks only.
