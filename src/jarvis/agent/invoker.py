@@ -37,6 +37,24 @@ PAIRED_TOOLS = {
     "paired_list_directory": {"read_fs"},
 }
 
+#: Local filesystem/shell tools. In a PAIRED session the target machine is
+#: the laptop, so these are structurally wrong (they would act on the
+#: server): the ReAct loop hides them from the model, and the invoker
+#: denies them with a pointer at the paired equivalent if the model tries
+#: one anyway. Values = the replacement to suggest.
+PAIRED_SESSION_LOCAL_TOOLS = {
+    "run_command": "run_paired_command",
+    "list_directory": "paired_list_directory",
+    "read_file": "paired_read_file",
+    "write_file": "paired_write_file",
+    "git": "run_paired_command (git ...)",
+    "vscode": "run_paired_command (code ...)",
+    "docker": "run_paired_command (docker ...)",
+    "process": "paired_system_info",
+    "read_logs": "run_paired_command",
+    "system_info": "paired_system_info",
+}
+
 #: Capabilities a LOCAL tool needs based on its risk class. Local
 #: command content is already gated by the command policy; capabilities
 #: scope the paired laptop, so only shell-class local tools need a cap.
@@ -117,6 +135,15 @@ class ToolInvoker:
         """Return a denial reason, or None when authorized."""
         caps = get_capabilities()
         pairing_code = get_pairing_code()
+
+        # Paired session: local execution tools act on the WRONG machine.
+        if pairing_code and tool_name in PAIRED_SESSION_LOCAL_TOOLS:
+            return (
+                f"This is a paired session targeting the laptop — local tool "
+                f"'{tool_name}' would run on the server instead. "
+                f"Use '{PAIRED_SESSION_LOCAL_TOOLS[tool_name]}' with the "
+                "laptop's absolute paths."
+            )
 
         required = PAIRED_TOOLS.get(tool_name)
         if required is not None:

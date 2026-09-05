@@ -299,3 +299,17 @@ construction. 78 boundary tests green total; boot smoke OK.
 
 **Rule recorded:** server-side code must NEVER probe the local filesystem to validate a
 paired-laptop path — the two filesystems are different worlds. Lexical checks only.
+
+**Second root cause (caught live on prod):** even with the resolver fixed, the model chose the
+LOCAL `list_directory` for a laptop path → server-side `/app/C:\Users\...` → "Path not found"
+twice → the exact reported "path does not exist, verify path and try again" answer.
+Fix (make the wrong thing impossible):
+- `invoker.PAIRED_SESSION_LOCAL_TOOLS`: in paired sessions the ReAct loop HIDES local fs/shell
+  tools from the model, and the invoker DENIES them with a pointer to the paired equivalent.
+- `parse_api_tool_calls`: a native function call named `final_answer` now maps to FinalAnswer
+  (models expressing completion as a fake function call burned a step on "Tool not found").
+- FreeLLM router: 402/"payment required"/"billing" errors are retryable → rotate past dead
+  free-tier providers (SambaNova 402 was killing turns); react_loop retries one LLM turn on
+  provider failure.
+- 84 boundary tests green incl. paired-session gating; verified live on prod with the exact
+  user flow (no tool hint).

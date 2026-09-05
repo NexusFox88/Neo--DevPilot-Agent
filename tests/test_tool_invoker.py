@@ -155,3 +155,51 @@ class TestResultUnion:
         from jarvis.tools.base import ToolFailure, ToolSuccess
         assert isinstance(ToolResult.success("x").outcome, ToolSuccess)
         assert isinstance(ToolResult.failure("x").outcome, ToolFailure)
+
+
+class TestPairedSessionGating:
+    """Local tools act on the WRONG machine in paired sessions."""
+
+    def test_local_tool_denied_in_paired_session_with_pointer(self):
+        from jarvis.execution_context import set_pairing_context, clear_pairing_context
+        from jarvis.tools.builtin.shell import RunCommandTool
+        invoker = ToolInvoker(_registry(RunCommandTool()))
+        tokens = set_pairing_context("AB12CD", capabilities=["shell"], workspace_root=None)
+        try:
+            result = asyncio.run(invoker.invoke("run_command", {"command": "git status"}))
+            assert result.is_error
+            assert "paired session" in result.error
+            assert "run_paired_command" in result.error
+        finally:
+            clear_pairing_context(tokens)
+
+    def test_local_tool_allowed_without_pairing(self):
+        from jarvis.tools.builtin.shell import RunCommandTool
+        invoker = ToolInvoker(_registry(RunCommandTool()))
+        result = asyncio.run(invoker.invoke("run_command", {"command": "python --version"}))
+        assert result.is_success  # local session: acts on this machine, correct
+
+    def test_react_loop_hides_local_tools_in_paired_session(self):
+        from jarvis.agent.react_loop import ReactAgentLoop
+        from jarvis.tools.builtin.paired_fs import PairedReadFileTool
+        from jarvis.tools.builtin.shell import RunCommandTool
+
+        registry = _registry(RunCommandTool(), PairedReadFileTool())
+        loop = ReactAgentLoop(llm_client=object(), registry=registry)
+
+        local = loop._tools_for({})
+        paired = loop._tools_for({"pairing_code": "AB12CD"})
+        local_names = {t["function"]["name"] for t in local}
+        paired_names = {t["function"]["name"] for t in paired}
+        assert "run_command" in local_names
+        assert "run_command" not in paired_names
+        assert "paired_read_file" in paired_names
+
+    def test_compact_prompt_omits_local_tools_in_paired_session(self):
+        from jarvis.agent.react_loop import ReactAgentLoop
+        from jarvis.tools.builtin.shell import RunCommandTool
+
+        registry = _registry(RunCommandTool())
+        loop = ReactAgentLoop(llm_client=object(), registry=registry)
+        assert "run_command" in loop._build_compact_tools({})
+        assert "run_command" not in loop._build_compact_tools({"pairing_code": "AB12CD"})

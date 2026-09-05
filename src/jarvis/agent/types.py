@@ -201,6 +201,21 @@ def parse_api_tool_calls(message: dict[str, Any]) -> AgentMessage:
         name = function.get("name")
         arguments = function.get("arguments", "{}")
 
+        # Some models express "I'm done" as a native function call named
+        # final_answer — that is an ANSWER, not a tool invocation.
+        if isinstance(name, str) and name.strip().lower() == "final_answer":
+            if isinstance(arguments, str):
+                try:
+                    args = json.loads(arguments) if arguments.strip() else {}
+                except json.JSONDecodeError:
+                    args = {}
+            else:
+                args = arguments if isinstance(arguments, dict) else {}
+            answer_text = str(args.get("answer") or "").strip()
+            if not answer_text:
+                answer_text = str(message.get("content") or "").strip()
+            return FinalAnswer(answer=answer_text)
+
         if not isinstance(name, str) or not name.strip():
             return Malformed(json.dumps(message), "tool_call is missing a function name")
 

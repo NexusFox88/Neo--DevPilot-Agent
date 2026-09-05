@@ -99,6 +99,24 @@ class TestParseApiToolCalls:
         msg = parse_api_tool_calls({"tool_calls": [{"function": {"arguments": "{}"}}]})
         assert isinstance(msg, Malformed)
 
+    def test_final_answer_as_native_function_is_an_answer(self):
+        # Some free-tier models express completion as a function call named
+        # final_answer — must map to FinalAnswer, not "Tool not found".
+        msg = parse_api_tool_calls({
+            "tool_calls": [{
+                "id": "call_9",
+                "function": {"name": "final_answer", "arguments": '{"answer": "All done."}'},
+            }]
+        })
+        assert msg == FinalAnswer(answer="All done.")
+
+    def test_final_answer_function_without_args_falls_back_to_content(self):
+        msg = parse_api_tool_calls({
+            "content": "Done via text.",
+            "tool_calls": [{"function": {"name": "final_answer", "arguments": "{}"}}],
+        })
+        assert msg == FinalAnswer(answer="Done via text.")
+
     def test_no_tool_calls_is_empty_answer(self):
         msg = parse_api_tool_calls({"content": ""})
         assert msg == FinalAnswer(answer="")

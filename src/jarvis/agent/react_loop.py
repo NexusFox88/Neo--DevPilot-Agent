@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Optional
 
-from jarvis.agent.invoker import ToolInvoker
+from jarvis.agent.invoker import ToolInvoker, PAIRED_SESSION_LOCAL_TOOLS
 from jarvis.agent.types import (
     AgentMessage,
     FinalAnswer,
@@ -135,11 +135,25 @@ class ReactAgentLoop:
         self.max_steps = max_steps
         self.step_timeout = step_timeout
         self.invoker = ToolInvoker(self.registry)
-        self._tools_payload = self.registry.get_schemas_for_llm()
+
+    def _tools_for(self, context: dict[str, Any] | None) -> list[dict]:
+        """Tool payload for THIS session, from the registry (single source).
+
+        Paired sessions hide local filesystem/shell tools: they act on the
+        server while the user's target is the laptop — the model calling
+        `list_directory` with a laptop path was a real production bug.
+        """
+        payload = self.registry.get_schemas_for_llm()
+        if context and context.get("pairing_code"):
+            return [
+                t for t in payload
+                if t.get("function", {}).get("name") not in PAIRED_SESSION_LOCAL_TOOLS
+            ]
+        return payload
 
     def _build_system_prompt(self, context: dict[str, Any] | None = None) -> str:
         """Build system prompt with compact tool list and optional workspace context."""
-        tools_compact = self._build_compact_tools()
+        tools_compact = self._build_compact_tools(context)
         prompt = REACT_SYSTEM_PROMPT.format(
             tools_compact=tools_compact,
             max_steps=self.max_steps,
@@ -160,7 +174,12 @@ class ReactAgentLoop:
                     prompt += f"\n- User home directory: {home_dir}"
                     prompt += f"\n- Desktop path: {home_dir}\\Desktop" if "\\" in workspace_root else f"\n- Desktop path: {home_dir}/Desktop"
             if pairing_code:
-                prompt += f"\n- Connected to paired laptop (use paired_* tools and run_paired_command)"
+                prompt += (
+                    "\n- Connected to paired laptop. Target machine is the LAPTOP: "
+                    "use paired_read_file / paired_write_file / paired_list_directory "
+                    "for files and run_paired_command for commands. Local filesystem "
+                    "tools are NOT available in this session."
+                )
                 try:
                     from jarvis.devices.agent_registry import get_agent_registry
                     agent_reg = get_agent_registry()
@@ -183,14 +202,22 @@ class ReactAgentLoop:
 
         return prompt
 
-    def _build_compact_tools(self) -> str:
+    def _build_compact_tools(self, context: dict[str, Any] | None = None) -> str:
         """Build compact tool descriptions FROM THE REGISTRY SCHEMAS.
 
         Single source of truth: whatever is registered is what the model
-        sees — a hand-maintained copy drifts (and had drifted).
+        sees — a hand-maintained copy drifts (and had drifted). Local
+        tools are omitted in paired sessions (see _tools_for).
         """
+        hidden = (
+            PAIRED_SESSION_LOCAL_TOOLS
+            if context and context.get("pairing_code")
+            else frozenset()
+        )
         lines = []
         for tool in self.registry.get_all():
+            if tool.name in hidden:
+                continue
             props = tool.schema.get("properties", {})
             required = set(tool.schema.get("required", []))
             params = ", ".join(
@@ -217,6 +244,7 @@ class ReactAgentLoop:
         """
         context = context or {}
         system_prompt = self._build_system_prompt(context)
+        tools_payload = self._tools_for(context)
 
         messages: list[dict[str, str]] = []
         if history:
@@ -236,13 +264,13 @@ class ReactAgentLoop:
 
             try:
                 response_text, native_response = await asyncio.wait_for(
-                    self._chat(messages, system_prompt),
+                    self._chat(messages, system_prompt, tools_payload),
                     timeout=self.step_timeout,
                 )
                 # Retry once if empty (some models in rotation return empty)
                 if not response_text and native_response is None:
                     response_text, native_response = await asyncio.wait_for(
-                        self._chat(messages, system_prompt),
+                        self._chat(messages, system_prompt, tools_payload),
                         timeout=self.step_timeout,
                     )
             except asyncio.TimeoutError:
@@ -260,7 +288,7 @@ class ReactAgentLoop:
                 logger.warning("LLM turn failed (%s); retrying once", e)
                 try:
                     response_text, native_response = await asyncio.wait_for(
-                        self._chat(messages, system_prompt),
+                        self._chat(messages, system_prompt, tools_payload),
                         timeout=self.step_timeout,
                     )
                 except Exception as e2:
@@ -360,7 +388,10 @@ class ReactAgentLoop:
         )
 
     async def _chat(
-        self, messages: list[dict[str, str]], system: str
+        self,
+        messages: list[dict[str, str]],
+        system: str,
+        tools_payload: list[dict] | None = None,
     ) -> tuple[str, object | None]:
         """One LLM turn as (text, native_response_or_None).
 
@@ -369,11 +400,11 @@ class ReactAgentLoop:
         a non-None native_response means "tool_calls present, parse them".
         """
         chat_with_tools = getattr(self.llm_client, "chat_with_tools", None)
-        if callable(chat_with_tools) and self._tools_payload:
+        if callable(chat_with_tools) and tools_payload:
             response = await chat_with_tools(
                 messages=messages,
                 system=system,
-                tools=self._tools_payload,
+                tools=tools_payload,
             )
             if getattr(response, "tool_calls", None):
                 return "", response
