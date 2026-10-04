@@ -230,6 +230,9 @@ export default function ChatScreen() {
     setInput('');
     addMessage('user', text);
     setIsLoading(true);
+    // Streaming paths manage isLoading in their own callbacks — the finally
+    // block must not clear it (that reset let users start overlapping runs).
+    let streaming = false;
 
     try {
       // Handle different command types (case-insensitive matching)
@@ -332,6 +335,7 @@ export default function ChatScreen() {
         if (!prompt) {
           addMessage('assistant', 'Please provide a message after /chat', true);
         } else {
+          streaming = true;
           sendStreaming(prompt);
           return; // sendStreaming manages isLoading
         }
@@ -369,13 +373,14 @@ export default function ChatScreen() {
         }
       } else {
         // Natural language → streaming AI chat (default path)
+        streaming = true;
         sendStreaming(text);
         return; // sendStreaming manages isLoading via callbacks
       }
     } catch (err) {
       addMessage('assistant', `Error: ${err instanceof Error ? err.message : 'Connection failed. Is the backend running?'}`, true);
     } finally {
-      setIsLoading(false);
+      if (!streaming) setIsLoading(false);
     }
   };
 

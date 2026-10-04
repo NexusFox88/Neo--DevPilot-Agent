@@ -55,6 +55,7 @@ interface ChatMessage {
   durationMs?: number;
   step?: number;
   expanded?: boolean;
+  isStreaming?: boolean;
 }
 
 interface TerminalLine {
@@ -600,8 +601,30 @@ export default function IDEScreen() {
 
       // Streaming agent (FreeLLM or Claude Code)
       const thinkingId = uid('thinking');
+      const answerId = uid('answer');
       let currentStepNumber = 0;
       let tokenBuffer = '';
+      let answerShown = false;
+
+      /** Show/refresh the live assistant message as tokens arrive. */
+      const streamAnswer = (text: string, done: boolean) => {
+        setChatMessages(prev => {
+          const idx = prev.findIndex(m => m.id === answerId);
+          const msg: ChatMessage = {
+            id: answerId,
+            role: 'assistant',
+            content: text || '…',
+            isStreaming: !done,
+          };
+          if (idx >= 0) {
+            const updated = [...prev];
+            updated[idx] = msg;
+            return updated;
+          }
+          return [...prev, msg];
+        });
+        if (!done) answerShown = true;
+      };
 
       const agentCallbacks = {
         onSessionId: (sid: string) => {
@@ -658,14 +681,22 @@ export default function IDEScreen() {
         },
         onToken: (chunk: string) => {
           tokenBuffer += chunk;
+          // Live streaming: the answer grows in place instead of appearing
+          // all at once when the run finishes.
+          streamAnswer(tokenBuffer, false);
+          chatScrollRef.current?.scrollToEnd({ animated: false });
         },
         onDone: (fullText: string) => {
           const finalText = fullText || tokenBuffer;
-          setChatMessages(prev => [...prev, {
-            id: uid('answer'),
-            role: 'assistant',
-            content: finalText || 'Done.',
-          }]);
+          if (answerShown || finalText) {
+            streamAnswer(finalText || 'Done.', true);
+          } else {
+            setChatMessages(prev => [...prev, {
+              id: answerId,
+              role: 'assistant',
+              content: finalText || 'Done.',
+            }]);
+          }
           setLoadingChat(false);
           setThinkingSteps([]);
 
