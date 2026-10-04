@@ -64,6 +64,11 @@ def get_pairing_code():
     return code
 PAIRING_CODE = get_pairing_code()
 
+# Bump when the agent/server message protocol changes incompatibly.
+# The server logs it (and warns on old agents) but keeps accepting —
+# compatibility is managed per-message, not per-connection.
+PROTOCOL_VERSION = 2
+
 
 def _file_extension(filename: str) -> str:
     if "." not in filename:
@@ -122,6 +127,35 @@ def _hmac_sign_message(payload: dict, shared_secret: str) -> dict:
     return {**payload, "_hmac_timestamp": timestamp, "_hmac_signature": signature}
 
 
+def _decode_output(b: bytes) -> str:
+    """Decode process output: try UTF-8 first (most tools, Python), then the
+    classic Windows codepages cmd.exe emits (cp1252 ANSI / cp437 OEM), then
+    give up gracefully. Prevents mojibake for non-ASCII output."""
+    if not b:
+        return ""
+    for enc in ("utf-8", "cp1252", "cp437"):
+        try:
+            return b.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return b.decode("utf-8", errors="replace")
+
+
+def _kill_process_tree(proc):
+    """Kill a subprocess and (on Windows) its children — a timed-out dev
+    server must not keep running orphaned on the laptop."""
+    try:
+        if platform.system() == "Windows":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+            )
+        else:
+            proc.kill()
+    except Exception:
+        pass
+
+
 class JarvisAgent:
     def __init__(self):
         base_url = SERVER_URL.replace("https://", "wss://").replace("http://", "ws://")
@@ -143,17 +177,24 @@ class JarvisAgent:
         # Set by connect() when the server rejects our device token — retried
         # on a long cool-down instead of the fast loop.
         self.registration_denied = False
+        # Serializes WS sends: message handlers run as concurrent tasks, and
+        # interleaved partial writes would corrupt the stream.
+        self._send_lock = asyncio.Lock()
+        # In-flight handler tasks (kept referenced so they aren't GC'd).
+        self._tasks: set = set()
 
     def log(self, msg, level="INFO"):
         ts = datetime.now().strftime("%H:%M:%S")
         print(f"[{ts}] [{level}] {msg}")
     async def connect(self):
         self.log(f"Connecting to JARVIS server at {self.ws_url} ...")
+        self.registration_denied = False
         try:
-            # Add connection timeout to prevent hanging
+            # Generous timeout: the server may be cold-starting (free-tier
+            # deploys can take ~60s to answer the first request).
             self.ws = await asyncio.wait_for(
-                websockets.connect(self.ws_url, ping_interval=30),
-                timeout=10
+                websockets.connect(self.ws_url, ping_interval=30, close_timeout=10),
+                timeout=75
             )
             # Send registration message with pairing code
             reg_msg = {
@@ -161,7 +202,8 @@ class JarvisAgent:
                 "hostname": self.name,
                 "platform": platform.system(),
                 "device_id": PAIRING_CODE,
-                "pairing_code": PAIRING_CODE
+                "pairing_code": PAIRING_CODE,
+                "protocol_version": PROTOCOL_VERSION,
             }
             if self.device_token:
                 reg_msg["device_token"] = self.device_token
@@ -205,7 +247,8 @@ class JarvisAgent:
         """Send a message, signing it with HMAC if secret is available."""
         if self.hmac_secret:
             payload = _hmac_sign_message(payload, self.hmac_secret)
-        await self.ws.send(json.dumps(payload))
+        async with self._send_lock:
+            await self.ws.send(json.dumps(payload))
 
     async def send_status(self):
         status = {
@@ -224,6 +267,7 @@ class JarvisAgent:
         # characters are refused outright.
         if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
             return {"success": False, "error": "Rejected: control characters in command", "stdout": "", "stderr": "", "exit_code": -1}
+        proc = None
         try:
             proc = await asyncio.create_subprocess_shell(
                 cmd,
@@ -235,14 +279,74 @@ class JarvisAgent:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
             return {
                 "success": proc.returncode == 0,
-                "stdout": stdout.decode("utf-8", errors="replace"),
-                "stderr": stderr.decode("utf-8", errors="replace"),
+                "stdout": _decode_output(stdout),
+                "stderr": _decode_output(stderr),
                 "exit_code": proc.returncode,
             }
         except asyncio.TimeoutError:
-            return {"success": False, "error": "Timeout", "stdout": "", "stderr": "", "exit_code": -1}
+            if proc is not None:
+                _kill_process_tree(proc)
+            return {"success": False, "error": f"Timeout after {timeout}s (process killed)", "stdout": "", "stderr": "", "exit_code": -1}
         except Exception as e:
+            if proc is not None and proc.returncode is None:
+                _kill_process_tree(proc)
             return {"success": False, "error": str(e), "stdout": "", "stderr": "", "exit_code": -1}
+
+    async def execute_stream(self, cmd, timeout=300, request_id=None):
+        """Streaming variant of execute: emit stream_chunk per stdout line and
+        a final stream_end. Used by the Claude Code relay for live output."""
+        if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
+            await self._send({"type": "stream_end", "request_id": request_id,
+                              "success": False, "error": "Rejected: control characters",
+                              "exit_code": -1, "stderr": ""})
+            return
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                shell=True,
+            )
+            stderr_task = asyncio.create_task(proc.stderr.read())
+            # Deadline caps EVERY readline, so a silent process (output
+            # redirected to a file) can't stream unbounded — the timeout
+            # fires even when no lines ever arrive.
+            deadline = asyncio.get_event_loop().time() + timeout
+            while True:
+                remaining = deadline - asyncio.get_event_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                try:
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    raise asyncio.TimeoutError
+                if not line:
+                    break
+                await self._send({
+                    "type": "stream_chunk",
+                    "request_id": request_id,
+                    "data": _decode_output(line).rstrip("\r\n"),
+                })
+            await proc.wait()
+            await self._send({
+                "type": "stream_end",
+                "request_id": request_id,
+                "success": proc.returncode == 0,
+                "stderr": _decode_output(await stderr_task),
+                "exit_code": proc.returncode,
+            })
+        except asyncio.TimeoutError:
+            if proc is not None:
+                _kill_process_tree(proc)
+            await self._send({"type": "stream_end", "request_id": request_id,
+                              "success": False, "error": f"Timeout after {timeout}s (process killed)",
+                              "exit_code": -1, "stderr": ""})
+        except Exception as e:
+            if proc is not None and proc.returncode is None:
+                _kill_process_tree(proc)
+            await self._send({"type": "stream_end", "request_id": request_id,
+                              "success": False, "error": str(e), "exit_code": -1, "stderr": ""})
 
     async def _reply_directory_list(self, data: dict, request_id: str | None):
         raw = (data.get("path") or "").strip()
@@ -701,6 +805,13 @@ class JarvisAgent:
                 result["request_id"] = request_id
                 await self._send(result)
 
+            elif msg_type == "execute_stream":
+                await self.execute_stream(
+                    data.get("command", ""),
+                    data.get("timeout", 300),
+                    request_id=request_id,
+                )
+
             elif msg_type == "status_request":
                 await self.send_status()
 
@@ -766,6 +877,13 @@ class JarvisAgent:
                     "telemetry": telemetry,
                 })
 
+    def _dispatch(self, msg):
+        """Run one message handler as a task so a long command never blocks
+        status/telemetry/FS requests behind it."""
+        task = asyncio.create_task(self.handle_message(msg))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
     async def run(self):
         print("\n" + "="*50)
         print("       JARVIS Remote Agent")
@@ -783,51 +901,54 @@ class JarvisAgent:
         print("")
         print("="*50 + "\n")
 
-        # First check if server is reachable
-        self.log("Checking if JARVIS server is running...")
-
-        retry_count = 0
-        max_retries = 3
-
-        while self.running and retry_count < max_retries:
+        # Reconnect-forever with exponential backoff + jitter. The server may
+        # cold-start (60s+), the laptop may resume from sleep before Wi-Fi is
+        # up, DNS may lag — giving up permanently was the old, broken behavior.
+        failures = 0
+        while self.running:
+            delay = 5.0
             try:
                 if await self.connect():
-                    self.log("Connected successfully! Waiting for commands...", "SUCCESS")
-                    retry_count = 0  # Reset retry count on successful connection
+                    failures = 0
+                    self.log("Waiting for commands...", "INFO")
                     async for msg in self.ws:
-                        await self.handle_message(msg)
+                        self._dispatch(msg)
+                    # Clean server-side close — reconnect promptly.
+                    self.log("Connection closed by server. Reconnecting...", "WARN")
                 else:
-                    retry_count += 1
-                    if retry_count < max_retries:
-                        self.log(f"Retrying connection ({retry_count}/{max_retries})...", "WARN")
+                    failures += 1
+                    if self.registration_denied:
+                        # Will not fix itself in seconds — long cool-down.
+                        delay = 300.0
+                    elif failures <= 3:
+                        delay = 5.0
+                        self.log(f"Connection attempt failed ({failures})...", "WARN")
                     else:
-                        self.log("Max connection attempts reached. Troubleshooting:", "ERROR")
-                        self.log(f"1. Check the server is up: {SERVER_URL}/health", "INFO")
-                        self.log("2. If the server was locked down (API key required),"
-                                 " put the same key in the JARVIS_API_KEY environment"
-                                 " variable or in ~/.jarvis/api_key", "INFO")
-                        self.log("3. Then restart this agent", "INFO")
-                        break
+                        import random
+                        delay = min(60.0, 5.0 * (1.7 ** (failures - 3))) + random.uniform(0, 2)
+                        self.log(
+                            f"Server unreachable ({failures} attempts) — retrying in {delay:.0f}s. "
+                            f"(If it just went to sleep, this is normal; the agent will reconnect by itself.)",
+                            "WARN",
+                        )
 
             except websockets.exceptions.ConnectionClosed:
                 self.log("Connection lost. Reconnecting...", "WARN")
-                retry_count = 0  # Don't count connection drops as retries
             except KeyboardInterrupt:
                 self.log("Stopping agent...", "INFO")
                 self.running = False
                 break
             except Exception as e:
-                self.log(f"Unexpected error: {e}", "ERROR")
-                retry_count += 1
+                failures += 1
+                import random
+                delay = min(60.0, 5.0 * (1.7 ** max(0, failures - 3))) + random.uniform(0, 2)
+                self.log(f"Unexpected error: {e} — retrying in {delay:.0f}s", "ERROR")
 
-            if self.running:
-                # A device-token denial will not fix itself in seconds — cool
-                # down so we don't hammer the server.
-                if self.registration_denied:
-                    self.registration_denied = False
-                    await asyncio.sleep(60)
-                else:
-                    await asyncio.sleep(5)
+            if self.running and delay > 0:
+                try:
+                    await asyncio.sleep(delay)
+                except KeyboardInterrupt:
+                    self.running = False
 
 def main():
     agent = JarvisAgent()

@@ -132,6 +132,54 @@ class AgentRegistry:
             return True
         return False
 
+    async def ping_agent(self, device_id: str) -> bool:
+        """Application-level liveness ping; the agent's pong refreshes the
+        heartbeat. A failed socket send marks the agent offline immediately."""
+        agent = self.get_agent(device_id)
+        if not agent:
+            return False
+        try:
+            await agent.websocket.send_text(json.dumps({
+                "type": "ping",
+                "session_token": agent.session_token,
+            }))
+            return True
+        except Exception as e:
+            logger.info("Ping to agent %s failed (%s) — marking offline", device_id, e)
+            agent.status = "offline"
+            return False
+
+    async def ping_all(self) -> int:
+        """Ping every registered agent; returns how many pings went out."""
+        sent = 0
+        for did in list(self.agents.keys()):
+            if await self.ping_agent(did):
+                sent += 1
+        return sent
+
+    def sweep_stale_agents(self, max_silence_seconds: int = 120) -> list[str]:
+        """
+        Mark agents whose last heartbeat is too old as offline.
+
+        Without this, a half-dead socket (NAT timeout, laptop vanished) keeps
+        status='online' forever and every request burns its full wait timeout.
+        Offline agents fail fast with the _offline sentinel instead.
+        """
+        now = datetime.now(timezone.utc)
+        stale: list[str] = []
+        for did, agent in list(self.agents.items()):
+            reference = agent.last_heartbeat or agent.registered_at
+            try:
+                ref_dt = datetime.fromisoformat(reference)
+            except (TypeError, ValueError):
+                continue
+            if (now - ref_dt).total_seconds() > max_silence_seconds:
+                agent.status = "offline"
+                stale.append(did)
+        if stale:
+            logger.info("Marked stale agents offline: %s", ", ".join(stale))
+        return stale
+
     def handle_agent_response(self, device_id: str, response):
         """Handle a response from an agent (called by websocket handler)."""
         # Handle case where response is a string instead of dict

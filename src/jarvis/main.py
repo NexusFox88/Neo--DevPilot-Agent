@@ -23,6 +23,8 @@ logger = get_logger("jarvis.main")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
+    import asyncio
+
     settings = get_settings()
 
     # Startup
@@ -39,9 +41,29 @@ async def lifespan(app: FastAPI):
     set_runtime_ai_provider("freellm")
     logger.info("AI: provider=freellm, url=%s", settings.freellm_api_url)
 
+    # Agent heartbeat: application-level pings + staleness sweep so half-dead
+    # sockets stop advertising 'online' and requests fail fast instead of
+    # burning their full wait timeout.
+    from jarvis.devices.agent_registry import get_agent_registry
+
+    async def _heartbeat_loop():
+        while True:
+            try:
+                registry = get_agent_registry()
+                await registry.ping_all()
+                registry.sweep_stale_agents(max_silence_seconds=120)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Heartbeat sweep error", exc_info=True)
+            await asyncio.sleep(30)
+
+    heartbeat_task = asyncio.create_task(_heartbeat_loop())
+
     yield
 
     # Shutdown
+    heartbeat_task.cancel()
     logger.info("Shutting down JARVIS")
 
 

@@ -3,12 +3,22 @@ services:
     name: neo-devpilot-api
     runtime: docker
     dockerfilePath: ./Dockerfile.cloud
+    # Free plan sleeps after 15 min idle (kills every phone/laptop socket and
+    # cold-starts for ~60s). Upgrade to starter + attach the disk below to
+    # make device credentials, audit log and chat history durable:
+    #   1. change plan to: starter
+    #   2. uncomment the disk block
+    #   3. uncomment JARVIS_DATA_DIR
     plan: free
     envVars:
       - key: PORT
         value: "8000"
       - key: PYTHONPATH
         value: /app/src
+      # Persistent disk mount for durable state (requires starter+ plan).
+      # Once enabled, all state under JARVIS_DATA_DIR survives redeploys.
+      # - key: JARVIS_DATA_DIR
+      #   value: /data
       # TODO(rotate): this key predates the security pass and exists in git
       # history. Rotate it on the FreeLLM admin dashboard, then update here
       # (or move to a Render secret env var) and everywhere it is referenced.
@@ -20,3 +30,7 @@ services:
       #     sync: false
       #   - key: JARVIS_REQUIRE_API_KEY
       #     value: "true"
+    # disk:
+    #   name: jarvis-data
+    #   mountPath: /data
+    #   sizeGB: 1

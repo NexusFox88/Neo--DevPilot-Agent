@@ -374,3 +374,50 @@ ships (Phase 2) — until then prod runs open-auth (RCE routes are gone, which w
 **Next phases:** P1 persistence + agent resilience + LLM reliability; P2 phone UX (timeouts,
 real IDE streaming, API-key UI, approvals); P3 delete dead subsystems (loop.py, devices/registry,
 self_heal, workflows, Kafka), repair the 33 drifted tests, CI gate, prod verification script.
+
+---
+
+### Session 6 (cont.) — Phase 1: core reliability (agent reconnect-forever, exec engine, heartbeats, installer, LLM fixes)
+
+**Agent (`agent-installer/jarvis_agent.py`):**
+- **Reconnect-forever**: replaces the 3-strike give-up. Exponential backoff (5s → 60s cap,
+  1.7×, +jitter), reset on success; registration-denied cools down 300s. Connect timeout
+  raised 10s→75s (Render cold start). The laptop now survives server sleeps, redeploys,
+  sleep/resume, and DNS lag without a human touching it.
+- **Exec engine**: `proc.kill()` on timeout via taskkill /T (process tree — orphaned dev
+  servers were the old behavior); output decode cascade utf-8 → cp1252 → cp437 (cmd.exe
+  mojibake fixed); message handlers run as concurrent tasks with a send-lock (a 120s command
+  no longer blocks status/FS/telemetry); **`execute_stream` implemented** (the shipped agent
+  silently dropped it — Claude Code streaming hung 300s then died). Deadline caps EVERY
+  readline: silent processes can't stream unbounded (found by the timeout test — `> nul`
+  redirect produced no lines so the old per-line check never fired).
+- `PROTOCOL_VERSION = 2` in register; device-token/API-key support from Phase 0.
+
+**Server:**
+- `agent_registry.ping_agent/ping_all/sweep_stale_agents` + lifespan heartbeat loop (30s):
+  application-level pings refresh heartbeats; agents silent >120s are marked offline →
+  requests against them fail FAST with `_offline` instead of burning 120s waits.
+- Chat DB moved `~/.jarvis/chat.db` → `data_dir/chat.db` (mountable persistent disk).
+- `render.yaml`: documented starter-plan + 1GB disk upgrade path (JARVIS_DATA_DIR=/data),
+  commented ready. Free tier keeps working as today.
+
+**LLM (`providers/freellm.py`):**
+- `chat_stream` now checks HTTP status — 401/402/429/5xx raise instead of yielding an empty
+  completion that looked like success.
+- `_api_messages` forwards assistant `tool_calls` + `tool`-role messages verbatim — the old
+  role/content flattening made multi-turn tool loops invisible to the model (it re-asked
+  instead of acting on results).
+- Router fallback chain deliberately NOT duplicated client-side: FreeLLM `auto` + its 402
+  rotation + react_loop's one-turn retry already cover it; a client model list would add
+  latency without resilience.
+
+**Installer (`install.bat` rewritten):** dead ngrok URL → real Render URL (optional CLI arg
+override); per-install venv (no global pip); device name defaults to %COMPUTERNAME% (no
+hardcoded personal name); run script restarts the agent if it ever exits; hidden autostart
+via Scheduled Task (logon, wscript launcher) + minimized desktop shortcut; uninstall notes.
+
+**Verify:** `tests/test_phase1_reliability.py` — 14 tests (staleness sweep, fail-fast on
+offline agents, ping token/mark-offline, tool-message passthrough, execute_stream chunks/end,
+BOTH timeout-kill paths incl. the silent-process case, decode cascade, chat DB path).
+Suite: **189 passed / 33** (same documented drift). `smoke_phase0.py` still green; agent
+compiles; `repro_bug.py` OK.
