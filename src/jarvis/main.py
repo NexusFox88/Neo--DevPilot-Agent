@@ -12,7 +12,6 @@ from jarvis import __version__
 from jarvis.config import get_settings
 from jarvis.api.v1.router import router as v1_router
 from jarvis.api.v1.mobile.router import router as mobile_router
-from jarvis.api.v1.device_management import router as device_router
 from jarvis.api.middleware.auth import APIKeyMiddleware
 from jarvis.api.middleware.security import SecurityMiddleware, get_rate_limiter
 from jarvis.core.logging import setup_logging, get_logger
@@ -116,9 +115,6 @@ def create_app() -> FastAPI:
 
     # Include mobile compatibility routes at root level
     app.include_router(mobile_router, tags=["Mobile"])
-
-    # Include device management routes
-    app.include_router(device_router, tags=["Devices"])
 
     # Root endpoint
     @app.get("/", tags=["Root"])

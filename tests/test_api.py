@@ -23,9 +23,8 @@ class TestAPIImports:
             tools,
             system,
             memory,
-            self_heal,
-            devices,
-            workflows,
+            agent_ws,
+            pairing,
             ide,
             observability,
         )
@@ -64,21 +63,10 @@ class TestAPIEndpoints:
         data = response.json()
         assert isinstance(data, list)
 
-    def test_self_heal_health(self, client):
-        response = client.get("/api/v1/self-heal/health")
-        assert response.status_code == 200
-
-    def test_devices_list(self, client):
-        response = client.get("/api/v1/devices")
-        assert response.status_code == 200
-        data = response.json()
-        assert isinstance(data, list)
-
-    def test_workflows_list(self, client):
-        response = client.get("/api/v1/workflows")
-        assert response.status_code == 200
-        data = response.json()
-        assert isinstance(data, list)
+    def test_removed_subsystem_routes_are_gone(self, client):
+        """self-heal/devices/workflows routers were deleted (dead subsystems)."""
+        for path in ("/api/v1/self-heal/health", "/api/v1/devices", "/api/v1/workflows"):
+            assert client.get(path).status_code == 404
 
     def test_ide_adapters(self, client):
         response = client.get("/api/v1/ide/adapters")
@@ -89,7 +77,7 @@ class TestAPIEndpoints:
         assert response.status_code == 200
 
     def test_observability_prometheus(self, client):
-        response = client.get("/api/v1/observability/prometheus")
+        response = client.get("/api/v1/observability/metrics/prometheus")
         assert response.status_code == 200
         # Should be text/plain content
         assert "text" in response.headers.get("content-type", "")
@@ -141,10 +129,10 @@ class TestChatEndpoint:
         assert "issues" in data
         assert "score" in data
 
-    def test_workflow_generate_no_llm_returns_503(self, client):
-        """Workflow generation returns 503 when no LLM is available."""
+    def test_workflow_generate_route_removed(self, client):
+        """The workflow engine was deleted — its generate route must be gone."""
         response = client.post(
             "/api/v1/workflows/generate",
             json={"description": "run tests then deploy"},
         )
-        assert response.status_code == 503
+        assert response.status_code == 404

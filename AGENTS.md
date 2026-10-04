@@ -421,3 +421,49 @@ offline agents, ping token/mark-offline, tool-message passthrough, execute_strea
 BOTH timeout-kill paths incl. the silent-process case, decode cascade, chat DB path).
 Suite: **189 passed / 33** (same documented drift). `smoke_phase0.py` still green; agent
 compiles; `repro_bug.py` OK.
+
+---
+
+### Session 6 (cont.) — Phase 2: phone-app UX fixes + Phase 3: dead-code purge → 100% green suite
+
+**Phase 2 — Frontend (`Frontend/`, tsc-clean):**
+- `executeCommand` client timeout now tracks the backend timeout (+20s) — the old
+  10s default killed installs/builds on the phone while they kept running on the laptop.
+- Cold-start/timeout/network errors get honest messages ("server waking up, try again")
+  instead of the misleading "Invalid pairing code"; 401 detection now matches the real
+  error format and points to Settings → API key.
+- **API-key Settings UI added** (Server Connection card → API Key row + secure-entry
+  modal; stored via SecureStore, sent on every request through existing buildHeaders).
+  This unblocks enabling `JARVIS_API_KEY`/`JARVIS_REQUIRE_API_KEY` on Render.
+- **Unpair no longer dead-ends**: Settings emits `jarvis-unpaired`; the root layout
+  listens and swaps to the pairing screen in-place (no app restart).
+- **IDE screen streams live**: onToken renders into an in-place growing assistant
+  message (was: buffer-everything, render-once-at-done).
+- Chat-screen race fixed: streaming paths keep `isLoading` set until their callbacks
+  finish — the finally block no longer resets it early (overlapping sends were possible).
+
+**Phase 3 — backend prune (verified app-invisible: zero Frontend calls to any removed route):**
+- DELETED: `self_heal/` + router, `workflows/` + router, `events/` (Kafka), the unused
+  multi-device stack (`devices/registry|protocol|distributor|multi_device|universal_controller`,
+  `api/v1/devices.py`, `device_management.py`, unmounted `laptop_controller.py`), drifted
+  tests for those systems, and 7 root-level scratch scripts.
+- KEPT (alive, documented): `agent/loop.py` (OODA AgentLoop — powers autonomous.py Mission
+  runs; its self-heal/distributor hooks removed, `_run_health_check` is now a no-op hook),
+  `agent/pipeline.py` (wired into agent streaming behind should_use_pipeline).
+- Executor SELF_HEAL strategy degrades to one retry then abort (engine is gone).
+- `devices/__init__.py` now exports only the live pieces (agent_registry, device_credentials).
+
+**Tests: every drifted test repaired or deleted — suite is 100% GREEN for the first time:
+177 passed / 0 failed** (start of session: 134 passed / 33 failed). test_core rewritten to
+the registry/schema API, test_observability to `Tracer(name=)`/SpanEvent attrs, test_api to
+current routes (removed ones asserted 404), test_pairing_security's Fernet tests replaced by
+a module-gone guard.
+
+**CI:** new `.github/workflows/ci.yml` (pytest + Frontend tsc on push/PR to main);
+`deploy-render.yml` now RUNS THE TESTS FIRST and only triggers the Render deploy hook on green.
+
+**Remaining known-debt (honest list):** phone XHR stream cancel still flag-based (no
+xhr.abort()); rate limiter still per-process in-memory; Render free tier still sleeps
+(upgrade path documented in render.yaml); FreeLLM key rotation pending (dashboard action);
+approval UI beyond Mission screen pending; long-command job model (job-id + poll) pending —
+current execute path now waits correctly but holds one HTTP request.

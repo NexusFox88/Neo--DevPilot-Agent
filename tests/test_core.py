@@ -1,9 +1,9 @@
 """
-Tests for the core JARVIS modules.
+Tests for the core JARVIS modules (written against the post-refactor API:
+registry-pattern tools with auto-generated schemas — see Session 3/6 notes).
 """
 
 import pytest
-from pathlib import Path
 
 
 class TestCoreImports:
@@ -18,7 +18,7 @@ class TestCoreImports:
             JarvisError,
             ToolNotFoundError,
             ToolExecutionError,
-            ConfigurationError,
+            LLMConnectionError,
         )
         assert JarvisError is not None
         assert ToolNotFoundError is not None
@@ -36,72 +36,66 @@ class TestToolRegistry:
         from jarvis.tools.registry import ToolRegistry
         assert ToolRegistry is not None
 
-    def test_registry_singleton(self):
-        from jarvis.tools.registry import ToolRegistry
-        r1 = ToolRegistry()
-        r2 = ToolRegistry()
-        # Both should be same instance (singleton)
-        assert r1 is r2
+    def test_global_registry_singleton(self):
+        # The module-level global is the shared instance; ToolRegistry() is a
+        # fresh local registry by design (tests use it for isolation).
+        from jarvis.tools.registry import tool_registry
+        from jarvis.tools.registry import tool_registry as again
+        assert tool_registry is again
+
+    def test_load_builtin_tools_registers_expected_tools(self):
+        from jarvis.tools.registry import load_builtin_tools, tool_registry
+        load_builtin_tools()
+        names = set(tool_registry.list_tools())
+        assert {"read_file", "write_file", "list_directory", "run_command",
+                "git", "run_paired_command"} <= names
 
     def test_list_tools(self):
-        from jarvis.tools.registry import ToolRegistry
-        registry = ToolRegistry()
-        tools = registry.list_tools()
+        from jarvis.tools.registry import load_builtin_tools, tool_registry
+        load_builtin_tools()
+        tools = tool_registry.list_tools()
         assert isinstance(tools, list)
 
 
 class TestToolSchema:
-    """Test tool schema definitions."""
+    """Schemas are auto-generated from tool definitions (no hand-written
+    ToolParameter classes anymore) — the source of truth is BaseTool.schema."""
 
-    def test_import_schema(self):
-        from jarvis.tools.schema import ToolParameter, ToolSchema
-        assert ToolParameter is not None
-        assert ToolSchema is not None
+    def test_auto_generated_schema_shape(self):
+        from jarvis.tools.builtin.file import ReadFileTool
+        schema = ReadFileTool().schema
+        assert schema["type"] == "object"
+        assert "path" in schema["properties"]
+        assert schema["required"] == ["path"]
 
-    def test_create_parameter(self):
-        from jarvis.tools.schema import ToolParameter
-        param = ToolParameter(
-            name="test_param",
-            param_type="string",
-            description="A test parameter",
-            required=True,
-        )
-        assert param.name == "test_param"
-        assert param.required is True
+    def test_llm_function_schema(self):
+        from jarvis.tools.builtin.file import ReadFileTool
+        s = ReadFileTool().get_schema_for_llm()
+        assert s["type"] == "function"
+        assert s["function"]["name"] == "read_file"
+        assert s["function"]["parameters"]["type"] == "object"
 
-    def test_create_schema(self):
-        from jarvis.tools.schema import ToolParameter, ToolSchema
-        schema = ToolSchema(
-            name="test_tool",
-            description="A test tool",
-            parameters=[
-                ToolParameter(
-                    name="input",
-                    param_type="string",
-                    description="Input value",
-                    required=True,
-                )
-            ],
-        )
-        assert schema.name == "test_tool"
-        assert len(schema.parameters) == 1
+    def test_validate_params_helper(self):
+        from jarvis.tools.schema import validate_params
+        result = validate_params({"path": "x"}, {"path": str})
+        assert result is True or result == []
 
 
 class TestBuiltinTools:
-    """Test builtin tools are available."""
+    """Test builtin tools are available under their current names."""
 
     def test_import_file_tools(self):
-        from jarvis.tools.builtin.file import FileReadTool, FileWriteTool
-        assert FileReadTool is not None
-        assert FileWriteTool is not None
+        from jarvis.tools.builtin.file import ReadFileTool, WriteFileTool, ListDirectoryTool
+        assert ReadFileTool is not None
+        assert WriteFileTool is not None
 
     def test_import_shell_tools(self):
-        from jarvis.tools.builtin.shell import ShellExecuteTool
-        assert ShellExecuteTool is not None
+        from jarvis.tools.builtin.shell import RunCommandTool
+        assert RunCommandTool is not None
 
     def test_import_git_tools(self):
-        from jarvis.tools.builtin.git import GitStatusTool, GitCommitTool
-        assert GitStatusTool is not None
+        from jarvis.tools.builtin.git import GitTool
+        assert GitTool is not None
 
     def test_import_system_tools(self):
         from jarvis.tools.builtin.system import SystemInfoTool

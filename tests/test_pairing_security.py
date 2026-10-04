@@ -226,15 +226,10 @@ class TestLockdown:
         paths = {r.path for r in app.routes}
         assert "/docs" in paths
 
-    def test_fernet_refuses_without_api_key(self, monkeypatch):
-        monkeypatch.delenv("JARVIS_API_KEY", raising=False)
-        from jarvis.devices import universal_controller as uc
-        with pytest.raises(RuntimeError):
-            uc._get_encryption_key()
-
-    def test_fernet_never_returns_ciphertext_as_password(self, monkeypatch):
-        monkeypatch.setenv("JARVIS_API_KEY", "one-key")
-        from jarvis.devices import universal_controller as uc
-        ct = uc._encrypt_password("hunter2")
-        monkeypatch.setenv("JARVIS_API_KEY", "rotated-key")
-        assert uc._decrypt_password(ct) is None
+    def test_ssh_credential_store_removed(self):
+        """universal_controller (SSH-credential store with the old
+        default-jarvis-key Fernet fallback) was deleted entirely in Phase 3
+        — no phone-app flow or mounted route referenced it."""
+        import importlib
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("jarvis.devices.universal_controller")

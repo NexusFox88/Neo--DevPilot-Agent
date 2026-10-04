@@ -98,26 +98,12 @@ async def health_check(
             "message": f"Fallback mode: {str(e)}",
         }
 
-    # Check Kafka (if enabled)
-    if getattr(settings, 'kafka_enabled', True):
-        try:
-            from jarvis.events.kafka_client import get_event_bus
-            event_bus = get_event_bus()
-            checks["kafka"] = {
-                "status": "ok" if event_bus.is_connected else "warning",
-                "message": "Connected" if event_bus.is_connected else "Using in-memory fallback",
-                "bootstrap_servers": getattr(settings, 'kafka_bootstrap_servers', 'localhost:9092'),
-            }
-        except Exception as e:
-            checks["kafka"] = {
-                "status": "warning",
-                "message": f"Fallback mode: {str(e)}",
-            }
-    else:
-        checks["kafka"] = {
-            "status": "disabled",
-            "message": "Kafka disabled in settings",
-        }
+    # Kafka event streaming was removed (dead subsystem — nothing consumed it);
+    # report it as disabled for any client that still reads this field.
+    checks["kafka"] = {
+        "status": "disabled",
+        "message": "Kafka event bus removed",
+    }
 
     # Overall status
     all_ok = all(c.get("status") == "ok" for c in checks.values())
