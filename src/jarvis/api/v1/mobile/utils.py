@@ -1,52 +1,5 @@
 import os
-import platform
-import asyncio
 from pathlib import Path
-from .models import CommandResponse
-
-async def run_command(command: str, timeout: int = 30) -> CommandResponse:
-    """Execute a shell command."""
-    try:
-        if platform.system() == "Windows":
-            shell = True
-        else:
-            shell = True
-
-        process = await asyncio.create_subprocess_shell(
-            command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            shell=shell,
-        )
-
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=timeout
-            )
-            stdout_str = stdout.decode('utf-8', errors='replace') if stdout else ""
-            stderr_str = stderr.decode('utf-8', errors='replace') if stderr else ""
-
-            return CommandResponse(
-                status="success" if process.returncode == 0 else "error",
-                stdout=stdout_str,
-                stderr=stderr_str,
-                exit_code=process.returncode,
-                message="Command executed successfully" if process.returncode == 0 else "Command failed"
-            )
-        except asyncio.TimeoutError:
-            process.kill()
-            return CommandResponse(
-                status="error",
-                message=f"Command timed out after {timeout}s",
-                exit_code=-1
-            )
-    except Exception as e:
-        return CommandResponse(
-            status="error",
-            message=str(e),
-            exit_code=-1
-        )
 
 def get_file_extension(filename: str) -> str:
     """Get file extension."""

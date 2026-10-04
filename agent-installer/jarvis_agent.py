@@ -28,13 +28,39 @@ DEVICE_NAME = os.getenv("JARVIS_DEVICE_NAME", platform.node())
 CONFIG_DIR = Path.home() / ".jarvis"
 CONFIG_DIR.mkdir(exist_ok=True)
 PAIRING_CODE_FILE = CONFIG_DIR / "pairing_code"
+# Long-lived device identity token issued by the server on first enrollment.
+# Knowing the pairing code alone can no longer steal this laptop's session.
+DEVICE_TOKEN_FILE = CONFIG_DIR / "device_token"
+API_KEY_FILE = CONFIG_DIR / "api_key"
+
+
+def get_api_key():
+    """Server API key: JARVIS_API_KEY env var wins, else ~/.jarvis/api_key."""
+    key = os.getenv("JARVIS_API_KEY", "").strip()
+    if key:
+        return key
+    if API_KEY_FILE.exists():
+        return API_KEY_FILE.read_text(encoding="utf-8").strip() or None
+    return None
+
+
+def get_device_token():
+    if DEVICE_TOKEN_FILE.exists():
+        return DEVICE_TOKEN_FILE.read_text(encoding="utf-8").strip() or None
+    return None
+
+
+def save_device_token(token: str):
+    DEVICE_TOKEN_FILE.write_text(token, encoding="utf-8")
+
+
 def get_pairing_code():
     """Generate or load the unique pairing code for this laptop."""
     if PAIRING_CODE_FILE.exists():
-        return PAIRING_CODE_FILE.read_text().strip()
+        return PAIRING_CODE_FILE.read_text(encoding="utf-8").strip()
     # Generate 6-character uppercase code (easy to type on phone)
     code = secrets.token_hex(3).upper()  # e.g., "A1B2C3"
-    PAIRING_CODE_FILE.write_text(code)
+    PAIRING_CODE_FILE.write_text(code, encoding="utf-8")
     return code
 PAIRING_CODE = get_pairing_code()
 
@@ -100,13 +126,23 @@ class JarvisAgent:
     def __init__(self):
         base_url = SERVER_URL.replace("https://", "wss://").replace("http://", "ws://")
         # Use pairing code as device ID - this links app to this specific laptop
-        self.ws_url = f"{base_url}/api/v1/ws/agents/{PAIRING_CODE}"
+        url = f"{base_url}/api/v1/ws/agents/{PAIRING_CODE}"
+        api_key = get_api_key()
+        if api_key:
+            from urllib.parse import quote
+            url += f"?api_key={quote(api_key)}"
+            self.log("Using API key from JARVIS_API_KEY / ~/.jarvis/api_key")
+        self.ws_url = url
         self.name = DEVICE_NAME
         self.running = True
         self.ws = None
         self.session_token = None
         self.hmac_secret = None
         self.capabilities = []
+        self.device_token = get_device_token()
+        # Set by connect() when the server rejects our device token — retried
+        # on a long cool-down instead of the fast loop.
+        self.registration_denied = False
 
     def log(self, msg, level="INFO"):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -127,6 +163,8 @@ class JarvisAgent:
                 "device_id": PAIRING_CODE,
                 "pairing_code": PAIRING_CODE
             }
+            if self.device_token:
+                reg_msg["device_token"] = self.device_token
             await self.ws.send(json.dumps(reg_msg))
             # Wait for confirmation
             response = await asyncio.wait_for(self.ws.recv(), timeout=5)
@@ -135,9 +173,25 @@ class JarvisAgent:
                 self.session_token = data.get("session_token")
                 self.hmac_secret = data.get("hmac_secret")
                 self.capabilities = data.get("capabilities", [])
+                new_token = data.get("device_token")
+                if new_token:
+                    save_device_token(new_token)
+                    self.device_token = new_token
+                    self.log("Device token issued by server and saved to ~/.jarvis/device_token", "INFO")
                 hmac_status = "HMAC enabled" if self.hmac_secret else "no HMAC"
                 self.log(f"Connected! {data.get('message', '')} ({hmac_status})", "SUCCESS")
                 return True
+            elif data.get("type") == "registration_denied":
+                self.registration_denied = True
+                self.log(f"REGISTRATION DENIED: {data.get('message', data.get('reason', 'unknown reason'))}", "ERROR")
+                self.log(
+                    "The server has pinned this pairing code to another device enrollment. "
+                    "Ask the server admin to clear it (DELETE /api/v1/ws/agents/"
+                    f"{PAIRING_CODE}/credentials) or generate a fresh pairing code and "
+                    "delete ~/.jarvis/pairing_code to re-pair.",
+                    "ERROR",
+                )
+                return False
             else:
                 self.log(f"Registration failed: {data}", "ERROR")
                 return False
@@ -747,11 +801,12 @@ class JarvisAgent:
                     if retry_count < max_retries:
                         self.log(f"Retrying connection ({retry_count}/{max_retries})...", "WARN")
                     else:
-                        self.log("Max retries reached. Please check if JARVIS server is running:", "ERROR")
-                        self.log("1. Open new terminal", "INFO")
-                        self.log("2. cd C:\\Users\\7CIN\\Desktop\\Jarvis", "INFO")
-                        self.log("3. python -m src.jarvis.main", "INFO")
-                        self.log("4. Then restart this agent", "INFO")
+                        self.log("Max connection attempts reached. Troubleshooting:", "ERROR")
+                        self.log(f"1. Check the server is up: {SERVER_URL}/health", "INFO")
+                        self.log("2. If the server was locked down (API key required),"
+                                 " put the same key in the JARVIS_API_KEY environment"
+                                 " variable or in ~/.jarvis/api_key", "INFO")
+                        self.log("3. Then restart this agent", "INFO")
                         break
 
             except websockets.exceptions.ConnectionClosed:
@@ -766,7 +821,13 @@ class JarvisAgent:
                 retry_count += 1
 
             if self.running:
-                await asyncio.sleep(5)
+                # A device-token denial will not fix itself in seconds — cool
+                # down so we don't hammer the server.
+                if self.registration_denied:
+                    self.registration_denied = False
+                    await asyncio.sleep(60)
+                else:
+                    await asyncio.sleep(5)
 
 def main():
     agent = JarvisAgent()

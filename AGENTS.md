@@ -313,3 +313,64 @@ Fix (make the wrong thing impossible):
   provider failure.
 - 84 boundary tests green incl. paired-session gating; verified live on prod with the exact
   user flow (no tool hint).
+
+---
+
+### Session 6 — Production-readiness Phase 0: close the security holes (RCE, open WS, pairing hijack, committed key)
+
+**Mandate:** full production-readiness program. Three deep audits (backend / laptop-agent+LLM /
+mobile app) produced the gap list; this session executed **Phase 0 — stop the bleeding**.
+
+**Audit verdict:** the product promise (control laptop from phone) was blocked by (1) outright
+server-side RCE, (2) auth that doesn't cover WebSockets, (3) a 6-hex pairing code being the ONLY
+credential to steal a laptop session, (4) a real FreeLLM key committed as a source default,
+(5) ephemeral-everything on Render, (6) agent fragility (3-strike reconnect, dead install.bat),
+(7) 10s phone timeouts vs 120s commands, fake IDE streaming. Phases 1–3 follow.
+
+**Phase 0 changes:**
+- **Deleted server-local execution surface** — `mobile/fs.py` + `mobile/ide.py` deleted,
+  `/system/run` + `/system/info` + `/git/run` removed (git.py kept token-store/laptop-gh paths
+  only). Verified the phone app NEVER called these (runSystemCommand/runGitCommand/openVSCode
+  already route through the paired `/api/v1/ws/agents/{code}/execute`), so removal is invisible
+  to the shipped app. 140 routes remain.
+- **Committed FreeLLM key out of `config.py`** (default now empty); key moved to `render.yaml`
+  with a TODO(rotate) note (it's already in git history — rotation on the FreeLLM dashboard is
+  the remaining action; render env var keeps prod working meanwhile).
+- **WebSocket auth:** `websocket_rejection_reason()` in auth.py (header OR `?api_key=` query) —
+  applied at the top of BOTH the agent WS and the phone WS. HTTP middleware can't see WS.
+- **Device tokens (the big one):** new `devices/device_credentials.py` — SHA-256-hashed token
+  store at `data/device_credentials.json`. First registration of an unknown device enrolls it
+  and issues a 256-bit token ONCE in the `registered` reply; every later registration of a known
+  device MUST present it or the connection is closed 1008 `device-token-mismatch` (+ audited).
+  Stealing/observing the pairing code no longer hijacks an enrolled laptop. Eviction/re-pair:
+  `DELETE /api/v1/ws/agents/{id}/credentials` (API-key guarded).
+- **Phone↔device binding:** pairing sessions are bound to the device whose code they verified —
+  `/pairing/devices` lists and `execute` (HTTP + phone-WS) act on THAT laptop only (was: any
+  phone controlled every connected laptop). Cross-device attempts → 403 + audit.
+- **CORS/docs lockdown:** `JARVIS_CORS_ORIGINS` env; with an API key configured → no browser
+  origins, `/docs` `/redoc` `/openapi.json` all disabled. Open-dev mode unchanged.
+- **Fernet fallback removed** (`universal_controller.py`): no `default-jarvis-key` — missing
+  JARVIS_API_KEY raises; decrypt failure returns None, never the ciphertext as a "password".
+- **Agent side (`agent-installer/jarvis_agent.py`):** stores/loads `~/.jarvis/device_token`,
+  presents it on register, honors `registration_denied` (60s cooldown, clear remediation text),
+  API-key support via `JARVIS_API_KEY` env or `~/.jarvis/api_key` (query param), stale hardcoded
+  troubleshooting text removed.
+
+**Verify:** `tests/test_pairing_security.py` — 19 new boundary tests (enroll/verify/reissue-refusal,
+bare-code hijack denial, missing/wrong/correct WS keys, cross-device 403, RCE-route 404s,
+docs/CORS lockdown, Fernet behavior). Suite: **175 passed / 33 failed** (same documented drift,
+zero regressions). Live smoke `smoke_phase0.py`: boots real uvicorn, full WS handshake
+(enroll → token → verified reconnect → hijack denied → phone→server→agent→phone execute 200)
++ RCE routes 404 + eviction endpoint. `repro_bug.py`, `test_jules_fix.py` still pass.
+**Testing gotcha recorded:** monkeypatching class attrs on pydantic-BaseSettings does nothing —
+drive settings via env vars + `get_settings.cache_clear()`.
+
+**ROLLout warning (important):** after this deploys, an OLD running agent enrolls fine on its
+first connect but will be DENIED on its second (it never stores the token). Restart the laptop
+agent with the updated `agent-installer/jarvis_agent.py` right after deploying. Enabling
+`JARVIS_API_KEY`/`JARVIS_REQUIRE_API_KEY` on Render waits until the app's Settings API-key field
+ships (Phase 2) — until then prod runs open-auth (RCE routes are gone, which was the actual fire).
+
+**Next phases:** P1 persistence + agent resilience + LLM reliability; P2 phone UX (timeouts,
+real IDE streaming, API-key UI, approvals); P3 delete dead subsystems (loop.py, devices/registry,
+self_heal, workflows, Kafka), repair the 33 drifted tests, CI gate, prod verification script.

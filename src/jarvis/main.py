@@ -45,24 +45,39 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down JARVIS")
 
 
+def _cors_origins(settings) -> list[str]:
+    """Explicit JARVIS_CORS_ORIGINS wins; otherwise '*' only while auth is
+    open (dev). Once an API key is configured, browsers get no origins —
+    native mobile apps are not affected by CORS."""
+    raw = (settings.cors_origins or "").strip()
+    if raw:
+        return [o.strip() for o in raw.split(",") if o.strip()]
+    return [] if settings.api_key else ["*"]
+
+
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     settings = get_settings()
+
+    # Interactive API docs are a free attack-surface map on an authenticated
+    # deployment — only expose them while auth is open (local dev).
+    docs_enabled = not settings.api_key
 
     app = FastAPI(
         title="JARVIS",
         description="Autonomous Developer Operating System",
         version=__version__,
         lifespan=lifespan,
-        docs_url="/docs",
-        redoc_url="/redoc",
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
 
     # CORS middleware
     # allow_credentials=True with allow_origins=["*"] is invalid for browsers; mobile clients use headers, not cookies
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=_cors_origins(settings),
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],

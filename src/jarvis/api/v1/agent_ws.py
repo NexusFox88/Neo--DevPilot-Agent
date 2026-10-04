@@ -2,14 +2,23 @@
 WebSocket handler for remote agents.
 
 Agents connect via WebSocket to receive commands and send status updates.
+
+Connection gates (in order):
+  1. API key (header or query param) — WS handshakes bypass the HTTP
+     middleware, so it is enforced here.
+  2. Device token on registration — a device that has enrolled before must
+     present the token it was issued; a bare pairing code can no longer
+     steal an established laptop's session.
 """
 
 import json
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, WebSocketDisconnect, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, WebSocketDisconnect, WebSocket
 from pydantic import BaseModel, Field
 
+from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reason
+from jarvis.devices import device_credentials
 from jarvis.devices.agent_registry import get_agent_registry
 from jarvis.core.logging import get_logger
 
@@ -32,6 +41,18 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
     registry = get_agent_registry()
     did = _norm_id(device_id)
 
+    # Gate 1: API key (WebSocket handshakes are not covered by the HTTP
+    # middleware). Accept-then-close so the client sees the reason.
+    rejection = websocket_rejection_reason(websocket)
+    if rejection:
+        try:
+            await websocket.accept()
+            await websocket.close(code=1008, reason=rejection)
+        except Exception:
+            pass
+        logger.warning("Rejected agent WebSocket %s: %s", did, rejection)
+        return
+
     try:
         await websocket.accept()
         logger.info(f"Agent connection attempt: {did} (path={device_id!r})")
@@ -50,6 +71,46 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
         # Register the agent
         hostname = reg_data.get("hostname", "unknown")
         platform = reg_data.get("platform", "unknown")
+        presented_token = reg_data.get("device_token")
+
+        # Gate 2: device credential. A known (already-enrolled) device must
+        # present the token it was issued at enrollment.
+        from jarvis.security.audit import audit_log
+
+        fresh_device_token = None
+        if device_credentials.known(did):
+            if presented_token and device_credentials.verify(did, presented_token):
+                device_credentials.touch(did, hostname)
+            else:
+                audit_log(
+                    "agent_registration_denied",
+                    pairing_code=did,
+                    detail={"reason": "device-token-mismatch", "hostname": hostname},
+                    success=False,
+                )
+                logger.warning(
+                    "Rejected registration for known device %s: missing/invalid device token", did
+                )
+                await websocket.send_text(json.dumps({
+                    "type": "registration_denied",
+                    "reason": "device-token-mismatch",
+                    "message": (
+                        "This pairing code is already pinned to a device. "
+                        "Restore that device's token file, or ask the admin to clear the "
+                        "credential (DELETE /api/v1/ws/agents/{device_id}/credentials), "
+                        "or pair again with a fresh code."
+                    ),
+                }))
+                await websocket.close(code=1008, reason="device-token-mismatch")
+                return
+        else:
+            fresh_device_token = device_credentials.enroll(did, hostname)
+            audit_log(
+                "agent_enrolled",
+                pairing_code=did,
+                detail={"hostname": hostname, "platform": platform},
+                success=True,
+            )
 
         agent = registry.register_agent(
             device_id=did,
@@ -59,14 +120,19 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
         )
 
         # Send confirmation with HMAC secret for message signing
-        await websocket.send_text(json.dumps({
+        confirmation = {
             "type": "registered",
             "device_id": did,
             "message": f"Welcome {hostname}",
             "session_token": agent.session_token,
             "hmac_secret": agent.hmac_secret,
             "capabilities": ["shell", "read_fs", "write_fs", "git", "network"]
-        }))
+        }
+        if fresh_device_token is not None:
+            # Issued exactly once — the agent must persist it and present it
+            # on every future registration.
+            confirmation["device_token"] = fresh_device_token
+        await websocket.send_text(json.dumps(confirmation))
 
         logger.info(f"Agent {hostname} registered successfully (HMAC enabled)")
 
@@ -202,7 +268,31 @@ async def execute_on_agent(device_id: str, request: dict):
         timeout
     )
 
+    audit_log(
+        "direct_execute",
+        pairing_code=device_id,
+        detail={"command": command, "timeout": timeout},
+        success=bool(result.get("success")),
+    )
     return result
+
+
+@router.delete("/agents/{device_id}/credentials")
+async def clear_device_credential(device_id: str, _: str = Depends(verify_api_key)):
+    """
+    Forget a paired device's enrolled credential (requires API key).
+
+    Use to evict a lost/stolen laptop, or to let a laptop that lost its
+    token file re-enroll with just its pairing code.
+    """
+    did = _norm_id(device_id)
+    removed = device_credentials.remove(did)
+    return {
+        "success": removed,
+        "device_id": did,
+        "message": "Credential removed — the device may re-enroll with its pairing code"
+        if removed else "No credential stored for this device",
+    }
 
 
 class FsListBody(BaseModel):

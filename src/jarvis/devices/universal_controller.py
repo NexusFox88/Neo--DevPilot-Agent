@@ -21,7 +21,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 import platform
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 from jarvis.core.logging import get_logger
 
@@ -37,8 +37,19 @@ class AccessMethod(str, Enum):
 
 
 def _get_encryption_key() -> bytes:
-    """Get or generate encryption key derived from JARVIS_API_KEY."""
-    api_key = os.environ.get("JARVIS_API_KEY", "default-jarvis-key")
+    """
+    Encryption key derived from JARVIS_API_KEY.
+
+    There is deliberately NO default: encrypting SSH passwords with a
+    publicly-known key is worse than not encrypting. Storing credentials
+    requires JARVIS_API_KEY to be configured.
+    """
+    api_key = os.environ.get("JARVIS_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "Cannot encrypt/decrypt stored credentials: JARVIS_API_KEY is not set. "
+            "Set it to a strong secret before saving laptop credentials."
+        )
     # Hash to ensure it's exactly 32 bytes for Fernet
     digest = hashlib.sha256(api_key.encode()).digest()
     return base64.urlsafe_b64encode(digest)
@@ -55,10 +66,11 @@ def _decrypt_password(encrypted_password: Optional[str]) -> Optional[str]:
     try:
         f = Fernet(_get_encryption_key())
         return f.decrypt(encrypted_password.encode()).decode()
-    except Exception:
-        # If decryption fails (e.g. key changed), return the raw string
-        # as it might not be encrypted (legacy data) or return None.
-        return encrypted_password
+    except InvalidToken:
+        # Corrupt or encrypted under a different key — never fall back to
+        # returning the raw ciphertext as if it were a password.
+        logger.warning("Stored credential could not be decrypted (key changed?) — discarding")
+        return None
 
 
 @dataclass
