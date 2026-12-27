@@ -10,12 +10,22 @@ import uuid
 import datetime
 from pathlib import Path
 
+from jarvis.config import get_settings
 from jarvis.core.logging import get_logger
 
 logger = get_logger("jarvis.chat.history")
 
-# Store db in the same config dir as other JARVIS data
-DB_PATH = Path.home() / ".jarvis" / "chat.db"
+
+def _default_db_path() -> Path:
+    """
+    Chat DB lives under the configurable data dir (JARVIS_DATA_DIR) so a
+    mounted persistent disk (Render) survives redeploys — it previously sat
+    in ~/.jarvis inside the ephemeral container and was wiped on every deploy.
+    """
+    return get_settings().data_dir / "chat.db"
+
+
+DB_PATH = _default_db_path()
 
 
 def _get_conn() -> sqlite3.Connection:

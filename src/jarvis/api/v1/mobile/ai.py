@@ -8,7 +8,7 @@ from .models import (
     IDEAgentActionRequest, IDEAgentActionResponse,
     AIProviderStatus
 )
-from .utils import run_command, detect_language, generate_diff
+from .utils import detect_language, generate_diff
 from jarvis.runtime_llm import get_runtime_llm
 
 router = APIRouter()

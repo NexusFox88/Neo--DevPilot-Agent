@@ -2,21 +2,21 @@
 Device Pairing API for Phone Connection.
 
 Phone users get a pairing code to connect to the server.
-Once paired, phone can control any connected laptop.
+A verified phone session is BOUND to the device whose pairing code it
+presented — it may list and control that laptop only, not every connected
+laptop.
 """
 
-import json
 import secrets
-import asyncio
-import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Depends, WebSocket, WebSocketDisconnect
 from dataclasses import dataclass, field
 
-from jarvis.api.middleware.security import verify_api_key
-from jarvis.devices.agent_registry import get_agent_registry
+from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reason
+from jarvis.devices.agent_registry import get_agent_registry, normalize_agent_device_id
+from jarvis.security.audit import audit_log
 from jarvis.core.logging import get_logger
 
 logger = get_logger("jarvis.api.pairing")
@@ -68,6 +68,11 @@ class PairingSession:
     verified: bool = False
     websocket: Optional[WebSocket] = None
     last_activity: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+def _session_owns_device(session: PairingSession, device_id: str) -> bool:
+    """A phone session controls only the laptop whose pairing code it verified."""
+    return normalize_agent_device_id(session.pairing_code) == normalize_agent_device_id(device_id)
 
 
 class PairingManager:
@@ -215,7 +220,7 @@ async def list_pairing_sessions(_: bool = Depends(verify_api_key)):
 
 @router.get("/devices")
 async def get_available_devices(phone_id: str):
-    """Get list of devices available to this phone."""
+    """Get list of devices available to this phone (its own paired laptop only)."""
     manager = get_pairing_manager()
     session = manager.get_session(phone_id)
 
@@ -235,6 +240,7 @@ async def get_available_devices(phone_id: str):
             last_seen=agent.last_heartbeat
         )
         for agent in agents
+        if _session_owns_device(session, agent.device_id)
     ]
 
     return {
@@ -257,6 +263,18 @@ async def execute_on_device(
     if not session or not session.verified:
         raise HTTPException(status_code=401, detail="Phone not paired or verified")
 
+    if not _session_owns_device(session, device_id):
+        audit_log(
+            "cross_device_execute_denied",
+            pairing_code=device_id,
+            detail={"phone_id": phone_id, "bound_to": session.pairing_code},
+            success=False,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="This phone session is not paired with that device"
+        )
+
     registry = get_agent_registry()
     result = await registry.send_command_to_agent(
         device_id,
@@ -274,10 +292,21 @@ async def phone_websocket(websocket: WebSocket, phone_id: str):
 
     Phone maintains persistent connection to receive notifications.
     """
+    # WS handshakes bypass the HTTP auth middleware — enforce the API key here.
+    rejection = websocket_rejection_reason(websocket)
+    if rejection:
+        try:
+            await websocket.accept()
+            await websocket.close(code=1008, reason=rejection)
+        except Exception:
+            pass
+        logger.warning("Rejected phone WebSocket %s: %s", phone_id, rejection)
+        return
+
     manager = get_pairing_manager()
     session = manager.get_session(phone_id)
 
-    if not session:
+    if not session or not session.verified:
         await websocket.close(code=1008, reason="Phone not paired")
         return
 
@@ -313,6 +342,7 @@ async def phone_websocket(websocket: WebSocket, phone_id: str):
                         "status": agent.status
                     }
                     for agent in agents
+                    if _session_owns_device(session, agent.device_id)
                 ]
                 await websocket.send_json({
                     "type": "devices_list",
@@ -323,6 +353,21 @@ async def phone_websocket(websocket: WebSocket, phone_id: str):
                 device_id = data.get("device_id")
                 command = data.get("command")
                 request_id = data.get("request_id")
+
+                if not _session_owns_device(session, device_id or ""):
+                    audit_log(
+                        "cross_device_execute_denied",
+                        pairing_code=str(device_id),
+                        detail={"phone_id": phone_id, "bound_to": session.pairing_code},
+                        success=False,
+                    )
+                    await websocket.send_json({
+                        "type": "command_response",
+                        "request_id": request_id,
+                        "success": False,
+                        "error": "This phone session is not paired with that device",
+                    })
+                    continue
 
                 registry = get_agent_registry()
                 result = await registry.send_command_to_agent(

@@ -26,9 +26,6 @@ from jarvis.core.exceptions import (
     PlanningError,
     ExecutionError,
 )
-from jarvis.self_heal.engine import SelfHealEngine, get_self_heal_engine
-from jarvis.devices.distributor import TaskDistributor, get_task_distributor
-from jarvis.devices.registry import DeviceRegistry, get_device_registry
 from jarvis.execution_context import (
     clear_pairing_context,
     set_pairing_context,
@@ -60,9 +57,6 @@ class AgentLoop:
         executor: Executor | None = None,
         tool_registry_instance: ToolRegistry | None = None,
         llm_client: Any = None,
-        self_heal_engine: SelfHealEngine | None = None,
-        task_distributor: TaskDistributor | None = None,
-        device_registry: DeviceRegistry | None = None,
     ):
         """
         Initialize the agent loop.
@@ -72,16 +66,10 @@ class AgentLoop:
             executor: Executor instance (created if not provided)
             tool_registry_instance: Tool registry (uses global if not provided)
             llm_client: LLM client for planning
-            self_heal_engine: Self-heal engine (uses global if not provided)
-            task_distributor: Task distributor (uses global if not provided)
-            device_registry: Device registry (uses global if not provided)
         """
         self.tool_registry = tool_registry_instance or tool_registry
         self.planner = planner or Planner()
         self.executor = executor or Executor()
-        self.self_heal = self_heal_engine or get_self_heal_engine()
-        self.distributor = task_distributor or get_task_distributor()
-        self.device_registry = device_registry or get_device_registry()
 
         # Wire up dependencies
         self.planner.set_tool_registry(self.tool_registry)
@@ -92,19 +80,11 @@ class AgentLoop:
 
         self.logger = get_logger("jarvis.agent.loop")
 
-        # Self-heal settings
-        self.pre_execution_health_check = True
-        self.auto_resolve_before_execute = False
-
-        # Distribution settings
-        self.distributed_execution = False  # Enable to use multi-device execution
-
         # Event callbacks
         self._on_plan_created: Callable | None = None
         self._on_step_started: Callable | None = None
         self._on_step_completed: Callable | None = None
         self._on_approval_required: Callable | None = None
-        self._on_health_issue: Callable | None = None
 
     def set_llm_client(self, client):
         """Set the LLM client for planning."""
@@ -128,41 +108,14 @@ class AgentLoop:
 
     async def _run_health_check(self, context: dict[str, Any]) -> None:
         """
-        Run pre-execution health check.
+        Pre-execution health check hook.
 
-        Detects issues that might affect execution.
+        The server-side self-heal engine was removed (it monitored the Render
+        container, not the user's laptop — the machine that actually matters
+        is reached through the paired-agent telemetry channel). Kept as a
+        no-op because autonomous.py calls it before runs.
         """
-        if not self.pre_execution_health_check:
-            return
-
-        try:
-            # Set project context if available
-            if "cwd" in context:
-                self.self_heal.set_project_root(context["cwd"])
-
-            # Run health check
-            status = await self.self_heal.check_health()
-
-            if not status.healthy:
-                self.logger.warning(
-                    f"Pre-execution health check: {status.errors} errors, "
-                    f"{status.critical} critical issues"
-                )
-
-                # Notify callback
-                if self._on_health_issue:
-                    try:
-                        self._on_health_issue(status)
-                    except Exception as e:
-                        self.logger.warning(f"Health callback failed: {e}")
-
-                # Auto-resolve if enabled
-                if self.auto_resolve_before_execute:
-                    self.logger.info("Attempting auto-resolution of health issues")
-                    await self.self_heal.auto_resolve()
-
-        except Exception as e:
-            self.logger.debug(f"Health check failed (non-blocking): {e}")
+        self.logger.debug("Health check skipped (self-heal engine removed)")
 
     async def execute(
         self,
@@ -399,103 +352,6 @@ class AgentLoop:
         )
 
         return await self.executor.execute_step(step)
-
-    async def get_health_status(self) -> dict:
-        """
-        Get current health status.
-
-        Returns summary of any detected issues.
-        """
-        status = await self.self_heal.check_health()
-        return status.to_dict()
-
-    async def resolve_health_issues(self, approved: bool = False) -> list[dict]:
-        """
-        Attempt to resolve any active health issues.
-
-        Args:
-            approved: Whether resolutions are pre-approved
-
-        Returns:
-            List of resolution records
-        """
-        async def approval_callback(issue, action):
-            return approved
-
-        resolutions = await self.self_heal.auto_resolve(
-            approval_callback=approval_callback if approved else None
-        )
-        return [r.to_dict() for r in resolutions]
-
-    # ═══════════════════════════════════════════════════════════════
-    # Distributed Execution
-    # ═══════════════════════════════════════════════════════════════
-
-    async def execute_distributed(
-        self,
-        tool_name: str,
-        params: dict[str, Any],
-        target_device: str | None = None,
-        priority: int = 5,
-    ) -> dict:
-        """
-        Execute a tool on a remote device.
-
-        Args:
-            tool_name: Name of tool to execute
-            params: Tool parameters
-            target_device: Specific device ID (optional)
-            priority: Task priority (1-10)
-
-        Returns:
-            Distribution result dictionary
-        """
-        result = await self.distributor.distribute(
-            tool_name=tool_name,
-            params=params,
-            target_device=target_device,
-            priority=priority,
-        )
-        return result.to_dict()
-
-    async def execute_parallel(
-        self,
-        tasks: list[tuple[str, dict[str, Any]]],
-    ) -> list[dict]:
-        """
-        Execute multiple tools in parallel across devices.
-
-        Args:
-            tasks: List of (tool_name, params) tuples
-
-        Returns:
-            List of distribution results
-        """
-        results = await self.distributor.distribute_parallel(tasks)
-        return [r.to_dict() for r in results]
-
-    def get_available_devices(self) -> list[dict]:
-        """
-        Get list of available devices for task execution.
-
-        Returns:
-            List of device info dictionaries
-        """
-        devices = self.device_registry.get_available()
-        return [d.to_dict() for d in devices]
-
-    def get_device_status(self, device_id: str) -> dict | None:
-        """
-        Get status of a specific device.
-
-        Args:
-            device_id: Device ID
-
-        Returns:
-            Device info dictionary or None
-        """
-        device = self.device_registry.get(device_id)
-        return device.to_dict() if device else None
 
 
 # Convenience function

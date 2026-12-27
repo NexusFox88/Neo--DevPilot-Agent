@@ -48,10 +48,36 @@ async function buildHeaders(
   return h;
 }
 
-function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutMs = 10000): Promise<Response> {
+function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 10000
+): Promise<Response> {
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeoutMs);
   return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(id));
+}
+
+/** True when the request died from our own AbortController (timeout). */
+function isAbortError(e: unknown): boolean {
+  return (
+    e instanceof Error &&
+    (e.name === 'AbortError' || /abort/i.test(e.message))
+  );
+}
+
+/** Human phrasing for client-side timeouts — usually a cold-starting server. */
+export function describeNetworkError(e: unknown, url: string): string {
+  if (isAbortError(e)) {
+    return (
+      `Server at ${url} took too long to answer — it may be waking up ` +
+      '(free-tier cold start can take up to a minute). Try again shortly.'
+    );
+  }
+  if (e instanceof Error && /network request failed|failed to fetch/i.test(e.message)) {
+    return `Cannot reach server at ${url}. Check your connection and the Server URL in Settings.`;
+  }
+  return e instanceof Error ? e.message : String(e);
 }
 
 async function apiGet<T>(path: string): Promise<T> {
@@ -100,14 +126,18 @@ async function apiDel<T>(path: string): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-async function apiCall<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function apiCall<T>(
+  path: string,
+  options: RequestInit = {},
+  timeoutMs = 10000
+): Promise<T> {
   const res = await fetchWithTimeout(`${configManager.backendUrl}${path}`, {
     ...options,
     headers: {
       ...(await buildHeaders()),
       ...(options.headers as Record<string, string>),
     },
-  });
+  }, timeoutMs);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(
@@ -172,12 +202,17 @@ export async function checkPairingCode(code: string): Promise<LaptopStatus> {
     if (e instanceof Error) {
       const m = e.message;
       if (m.includes('localhost') || m.includes('ngrok')) throw e;
-      if (m.includes('API error 401') || m.includes('Missing API key')) {
-        throw new Error('Server requires an API key. Add it in Settings (same key as JARVIS_API_KEY on the PC).');
+      if (m.includes('API error 401') || m.includes('Missing API key') || m.includes('401')) {
+        throw new Error('Server requires an API key. Add it in Settings → Server Connection (same key as JARVIS_API_KEY on the server).');
+      }
+      if (isAbortError(e)) {
+        throw new Error(
+          `Server at ${configManager.backendUrl} is waking up (cold start can take up to a minute). Try again shortly.`
+        );
       }
       if (m.includes('Network request failed') || m.includes('Failed to fetch')) {
         throw new Error(
-          `Cannot reach server at ${configManager.backendUrl}. Check Wi‑Fi/VPN and that the URL is correct (use https ngrok URL from the PC).`
+          `Cannot reach server at ${configManager.backendUrl}. Check Wi‑Fi/VPN and that the URL is correct.`
         );
       }
       if (m.length > 0 && !m.startsWith('Invalid pairing')) throw e;
@@ -214,12 +249,16 @@ export async function executeCommand(
   if (!code) {
     throw new Error('No laptop paired. Please enter your pairing code first.');
   }
+  // The client must wait at least as long as the laptop is allowed to run the
+  // command (+ slack) — the old 10s default killed installs/builds locally
+  // while they kept running on the laptop.
   const raw = await apiCall<Record<string, unknown>>(
     `/api/v1/ws/agents/${encodeURIComponent(code)}/execute`,
     {
       method: 'POST',
       body: JSON.stringify({ command, timeout }),
-    }
+    },
+    (timeout + 20) * 1000
   );
   return normalizeCommandResult(raw);
 }

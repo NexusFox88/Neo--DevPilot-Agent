@@ -85,6 +85,10 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
 
     Checks X-API-Key header against configured key.
     Public endpoints and CORS preflights are exempted.
+
+    Note: BaseHTTPMiddleware does NOT intercept WebSocket connections —
+    the WS endpoints (agent + phone) call `verify_websocket_credentials`
+    themselves at the top of their handlers.
     """
 
     async def dispatch(self, request: Request, call_next):
@@ -145,4 +149,51 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-__all__ = ["APIKeyMiddleware", "verify_api_key", "api_key_header"]
+def websocket_rejection_reason(websocket) -> str | None:
+    """
+    Validate API-key credentials on a WebSocket handshake.
+
+    Browser/React-Native WebSocket clients cannot set custom headers, so the
+    key may arrive as the `X-API-Key` header (Python `websockets` clients),
+    or as an `api_key` / `token` query parameter (browser clients).
+
+    Returns None when the connection may proceed; otherwise a short machine
+    reason ("missing-api-key" | "invalid-api-key" | "server-locked") that the
+    caller should deliver via close(code=1008, reason=...).
+    """
+    settings = get_settings()
+
+    if not settings.api_key:
+        global _warned_open_auth
+        if settings.require_api_key:
+            return "server-locked"
+        if not _warned_open_auth:
+            _warned_open_auth = True
+            logger.warning(
+                "AUTH: no API key configured — WebSocket endpoints are OPEN. "
+                "Set JARVIS_API_KEY (and JARVIS_REQUIRE_API_KEY=true to fail closed)."
+            )
+        return None
+
+    key = (
+        websocket.headers.get("X-API-Key")
+        or websocket.query_params.get("api_key")
+        or websocket.query_params.get("token")
+    )
+    if not key:
+        return "missing-api-key"
+    if not _matches_configured(key, settings.api_key):
+        logger.warning(
+            "Invalid API key on WebSocket from %s",
+            websocket.client.host if websocket.client else "unknown",
+        )
+        return "invalid-api-key"
+    return None
+
+
+__all__ = [
+    "APIKeyMiddleware",
+    "verify_api_key",
+    "api_key_header",
+    "websocket_rejection_reason",
+]

@@ -12,7 +12,6 @@ from jarvis import __version__
 from jarvis.config import get_settings
 from jarvis.api.v1.router import router as v1_router
 from jarvis.api.v1.mobile.router import router as mobile_router
-from jarvis.api.v1.device_management import router as device_router
 from jarvis.api.middleware.auth import APIKeyMiddleware
 from jarvis.api.middleware.security import SecurityMiddleware, get_rate_limiter
 from jarvis.core.logging import setup_logging, get_logger
@@ -23,6 +22,8 @@ logger = get_logger("jarvis.main")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
+    import asyncio
+
     settings = get_settings()
 
     # Startup
@@ -39,30 +40,65 @@ async def lifespan(app: FastAPI):
     set_runtime_ai_provider("freellm")
     logger.info("AI: provider=freellm, url=%s", settings.freellm_api_url)
 
+    # Agent heartbeat: application-level pings + staleness sweep so half-dead
+    # sockets stop advertising 'online' and requests fail fast instead of
+    # burning their full wait timeout.
+    from jarvis.devices.agent_registry import get_agent_registry
+
+    async def _heartbeat_loop():
+        while True:
+            try:
+                registry = get_agent_registry()
+                await registry.ping_all()
+                registry.sweep_stale_agents(max_silence_seconds=120)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Heartbeat sweep error", exc_info=True)
+            await asyncio.sleep(30)
+
+    heartbeat_task = asyncio.create_task(_heartbeat_loop())
+
     yield
 
     # Shutdown
+    heartbeat_task.cancel()
     logger.info("Shutting down JARVIS")
+
+
+def _cors_origins(settings) -> list[str]:
+    """Explicit JARVIS_CORS_ORIGINS wins; otherwise '*' only while auth is
+    open (dev). Once an API key is configured, browsers get no origins —
+    native mobile apps are not affected by CORS."""
+    raw = (settings.cors_origins or "").strip()
+    if raw:
+        return [o.strip() for o in raw.split(",") if o.strip()]
+    return [] if settings.api_key else ["*"]
 
 
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     settings = get_settings()
 
+    # Interactive API docs are a free attack-surface map on an authenticated
+    # deployment — only expose them while auth is open (local dev).
+    docs_enabled = not settings.api_key
+
     app = FastAPI(
         title="JARVIS",
         description="Autonomous Developer Operating System",
         version=__version__,
         lifespan=lifespan,
-        docs_url="/docs",
-        redoc_url="/redoc",
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
 
     # CORS middleware
     # allow_credentials=True with allow_origins=["*"] is invalid for browsers; mobile clients use headers, not cookies
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=_cors_origins(settings),
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -79,9 +115,6 @@ def create_app() -> FastAPI:
 
     # Include mobile compatibility routes at root level
     app.include_router(mobile_router, tags=["Mobile"])
-
-    # Include device management routes
-    app.include_router(device_router, tags=["Devices"])
 
     # Root endpoint
     @app.get("/", tags=["Root"])

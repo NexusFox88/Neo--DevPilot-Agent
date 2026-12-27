@@ -150,12 +150,12 @@ class TestTracing:
         span.add_event("event_occurred", {"detail": "info"})
 
         assert len(span.events) == 1
-        assert span.events[0]["name"] == "event_occurred"
+        assert span.events[0].name == "event_occurred"
 
     def test_tracer(self):
         from jarvis.observability.tracing import Tracer
 
-        tracer = Tracer(service_name="test_service")
+        tracer = Tracer(name="test_service")
 
         span = tracer.start_span("operation")
         assert span is not None

@@ -1,46 +1,27 @@
 """
-Multi-device orchestration for JARVIS.
+Devices package for JARVIS.
 
-Enables distributed task execution across multiple devices.
+What remains after the production-readiness prune:
+- `agent_registry` — the LIVE agent registry (paired laptops over WebSocket).
+- `device_credentials` — enrollment tokens that pin a pairing code to one laptop.
+
+The unused multi-device orchestration stack (DeviceRegistry / TaskDistributor /
+DeviceProtocol / multi_device store / universal SSH controller) was removed —
+no phone-app flow or mounted route referenced it.
 """
 
-from jarvis.devices.models.device import (
-    Device,
-    DeviceType,
-    DeviceStatus,
-    DeviceRole,
-    DeviceCapabilities,
-    DeviceMetrics,
-    DeviceTask,
+from jarvis.devices.agent_registry import (
+    AgentRegistry,
+    RegisteredAgent,
+    get_agent_registry,
+    normalize_agent_device_id,
 )
-from jarvis.devices.registry import DeviceRegistry, get_device_registry
-from jarvis.devices.protocol import DeviceProtocol, DeviceMessage, MessageType
-from jarvis.devices.distributor import (
-    TaskDistributor,
-    LoadBalanceStrategy,
-    DistributionResult,
-    get_task_distributor,
-)
+from jarvis.devices import device_credentials
 
 __all__ = [
-    # Models
-    "Device",
-    "DeviceType",
-    "DeviceStatus",
-    "DeviceRole",
-    "DeviceCapabilities",
-    "DeviceMetrics",
-    "DeviceTask",
-    # Registry
-    "DeviceRegistry",
-    "get_device_registry",
-    # Protocol
-    "DeviceProtocol",
-    "DeviceMessage",
-    "MessageType",
-    # Distributor
-    "TaskDistributor",
-    "LoadBalanceStrategy",
-    "DistributionResult",
-    "get_task_distributor",
+    "AgentRegistry",
+    "RegisteredAgent",
+    "get_agent_registry",
+    "normalize_agent_device_id",
+    "device_credentials",
 ]

@@ -313,3 +313,173 @@ Fix (make the wrong thing impossible):
   provider failure.
 - 84 boundary tests green incl. paired-session gating; verified live on prod with the exact
   user flow (no tool hint).
+
+---
+
+### Session 6 — Production-readiness Phase 0: close the security holes (RCE, open WS, pairing hijack, committed key)
+
+**Mandate:** full production-readiness program. Three deep audits (backend / laptop-agent+LLM /
+mobile app) produced the gap list; this session executed **Phase 0 — stop the bleeding**.
+
+**Audit verdict:** the product promise (control laptop from phone) was blocked by (1) outright
+server-side RCE, (2) auth that doesn't cover WebSockets, (3) a 6-hex pairing code being the ONLY
+credential to steal a laptop session, (4) a real FreeLLM key committed as a source default,
+(5) ephemeral-everything on Render, (6) agent fragility (3-strike reconnect, dead install.bat),
+(7) 10s phone timeouts vs 120s commands, fake IDE streaming. Phases 1–3 follow.
+
+**Phase 0 changes:**
+- **Deleted server-local execution surface** — `mobile/fs.py` + `mobile/ide.py` deleted,
+  `/system/run` + `/system/info` + `/git/run` removed (git.py kept token-store/laptop-gh paths
+  only). Verified the phone app NEVER called these (runSystemCommand/runGitCommand/openVSCode
+  already route through the paired `/api/v1/ws/agents/{code}/execute`), so removal is invisible
+  to the shipped app. 140 routes remain.
+- **Committed FreeLLM key out of `config.py`** (default now empty); key moved to `render.yaml`
+  with a TODO(rotate) note (it's already in git history — rotation on the FreeLLM dashboard is
+  the remaining action; render env var keeps prod working meanwhile).
+- **WebSocket auth:** `websocket_rejection_reason()` in auth.py (header OR `?api_key=` query) —
+  applied at the top of BOTH the agent WS and the phone WS. HTTP middleware can't see WS.
+- **Device tokens (the big one):** new `devices/device_credentials.py` — SHA-256-hashed token
+  store at `data/device_credentials.json`. First registration of an unknown device enrolls it
+  and issues a 256-bit token ONCE in the `registered` reply; every later registration of a known
+  device MUST present it or the connection is closed 1008 `device-token-mismatch` (+ audited).
+  Stealing/observing the pairing code no longer hijacks an enrolled laptop. Eviction/re-pair:
+  `DELETE /api/v1/ws/agents/{id}/credentials` (API-key guarded).
+- **Phone↔device binding:** pairing sessions are bound to the device whose code they verified —
+  `/pairing/devices` lists and `execute` (HTTP + phone-WS) act on THAT laptop only (was: any
+  phone controlled every connected laptop). Cross-device attempts → 403 + audit.
+- **CORS/docs lockdown:** `JARVIS_CORS_ORIGINS` env; with an API key configured → no browser
+  origins, `/docs` `/redoc` `/openapi.json` all disabled. Open-dev mode unchanged.
+- **Fernet fallback removed** (`universal_controller.py`): no `default-jarvis-key` — missing
+  JARVIS_API_KEY raises; decrypt failure returns None, never the ciphertext as a "password".
+- **Agent side (`agent-installer/jarvis_agent.py`):** stores/loads `~/.jarvis/device_token`,
+  presents it on register, honors `registration_denied` (60s cooldown, clear remediation text),
+  API-key support via `JARVIS_API_KEY` env or `~/.jarvis/api_key` (query param), stale hardcoded
+  troubleshooting text removed.
+
+**Verify:** `tests/test_pairing_security.py` — 19 new boundary tests (enroll/verify/reissue-refusal,
+bare-code hijack denial, missing/wrong/correct WS keys, cross-device 403, RCE-route 404s,
+docs/CORS lockdown, Fernet behavior). Suite: **175 passed / 33 failed** (same documented drift,
+zero regressions). Live smoke `smoke_phase0.py`: boots real uvicorn, full WS handshake
+(enroll → token → verified reconnect → hijack denied → phone→server→agent→phone execute 200)
++ RCE routes 404 + eviction endpoint. `repro_bug.py`, `test_jules_fix.py` still pass.
+**Testing gotcha recorded:** monkeypatching class attrs on pydantic-BaseSettings does nothing —
+drive settings via env vars + `get_settings.cache_clear()`.
+
+**ROLLout warning (important):** after this deploys, an OLD running agent enrolls fine on its
+first connect but will be DENIED on its second (it never stores the token). Restart the laptop
+agent with the updated `agent-installer/jarvis_agent.py` right after deploying. Enabling
+`JARVIS_API_KEY`/`JARVIS_REQUIRE_API_KEY` on Render waits until the app's Settings API-key field
+ships (Phase 2) — until then prod runs open-auth (RCE routes are gone, which was the actual fire).
+
+**Next phases:** P1 persistence + agent resilience + LLM reliability; P2 phone UX (timeouts,
+real IDE streaming, API-key UI, approvals); P3 delete dead subsystems (loop.py, devices/registry,
+self_heal, workflows, Kafka), repair the 33 drifted tests, CI gate, prod verification script.
+
+---
+
+### Session 6 (cont.) — Phase 1: core reliability (agent reconnect-forever, exec engine, heartbeats, installer, LLM fixes)
+
+**Agent (`agent-installer/jarvis_agent.py`):**
+- **Reconnect-forever**: replaces the 3-strike give-up. Exponential backoff (5s → 60s cap,
+  1.7×, +jitter), reset on success; registration-denied cools down 300s. Connect timeout
+  raised 10s→75s (Render cold start). The laptop now survives server sleeps, redeploys,
+  sleep/resume, and DNS lag without a human touching it.
+- **Exec engine**: `proc.kill()` on timeout via taskkill /T (process tree — orphaned dev
+  servers were the old behavior); output decode cascade utf-8 → cp1252 → cp437 (cmd.exe
+  mojibake fixed); message handlers run as concurrent tasks with a send-lock (a 120s command
+  no longer blocks status/FS/telemetry); **`execute_stream` implemented** (the shipped agent
+  silently dropped it — Claude Code streaming hung 300s then died). Deadline caps EVERY
+  readline: silent processes can't stream unbounded (found by the timeout test — `> nul`
+  redirect produced no lines so the old per-line check never fired).
+- `PROTOCOL_VERSION = 2` in register; device-token/API-key support from Phase 0.
+
+**Server:**
+- `agent_registry.ping_agent/ping_all/sweep_stale_agents` + lifespan heartbeat loop (30s):
+  application-level pings refresh heartbeats; agents silent >120s are marked offline →
+  requests against them fail FAST with `_offline` instead of burning 120s waits.
+- Chat DB moved `~/.jarvis/chat.db` → `data_dir/chat.db` (mountable persistent disk).
+- `render.yaml`: documented starter-plan + 1GB disk upgrade path (JARVIS_DATA_DIR=/data),
+  commented ready. Free tier keeps working as today.
+
+**LLM (`providers/freellm.py`):**
+- `chat_stream` now checks HTTP status — 401/402/429/5xx raise instead of yielding an empty
+  completion that looked like success.
+- `_api_messages` forwards assistant `tool_calls` + `tool`-role messages verbatim — the old
+  role/content flattening made multi-turn tool loops invisible to the model (it re-asked
+  instead of acting on results).
+- Router fallback chain deliberately NOT duplicated client-side: FreeLLM `auto` + its 402
+  rotation + react_loop's one-turn retry already cover it; a client model list would add
+  latency without resilience.
+
+**Installer (`install.bat` rewritten):** dead ngrok URL → real Render URL (optional CLI arg
+override); per-install venv (no global pip); device name defaults to %COMPUTERNAME% (no
+hardcoded personal name); run script restarts the agent if it ever exits; hidden autostart
+via Scheduled Task (logon, wscript launcher) + minimized desktop shortcut; uninstall notes.
+
+**Verify:** `tests/test_phase1_reliability.py` — 14 tests (staleness sweep, fail-fast on
+offline agents, ping token/mark-offline, tool-message passthrough, execute_stream chunks/end,
+BOTH timeout-kill paths incl. the silent-process case, decode cascade, chat DB path).
+Suite: **189 passed / 33** (same documented drift). `smoke_phase0.py` still green; agent
+compiles; `repro_bug.py` OK.
+
+---
+
+### Session 6 (cont.) — Phase 2: phone-app UX fixes + Phase 3: dead-code purge → 100% green suite
+
+**Phase 2 — Frontend (`Frontend/`, tsc-clean):**
+- `executeCommand` client timeout now tracks the backend timeout (+20s) — the old
+  10s default killed installs/builds on the phone while they kept running on the laptop.
+- Cold-start/timeout/network errors get honest messages ("server waking up, try again")
+  instead of the misleading "Invalid pairing code"; 401 detection now matches the real
+  error format and points to Settings → API key.
+- **API-key Settings UI added** (Server Connection card → API Key row + secure-entry
+  modal; stored via SecureStore, sent on every request through existing buildHeaders).
+  This unblocks enabling `JARVIS_API_KEY`/`JARVIS_REQUIRE_API_KEY` on Render.
+- **Unpair no longer dead-ends**: Settings emits `jarvis-unpaired`; the root layout
+  listens and swaps to the pairing screen in-place (no app restart).
+- **IDE screen streams live**: onToken renders into an in-place growing assistant
+  message (was: buffer-everything, render-once-at-done).
+- Chat-screen race fixed: streaming paths keep `isLoading` set until their callbacks
+  finish — the finally block no longer resets it early (overlapping sends were possible).
+
+**Phase 3 — backend prune (verified app-invisible: zero Frontend calls to any removed route):**
+- DELETED: `self_heal/` + router, `workflows/` + router, `events/` (Kafka), the unused
+  multi-device stack (`devices/registry|protocol|distributor|multi_device|universal_controller`,
+  `api/v1/devices.py`, `device_management.py`, unmounted `laptop_controller.py`), drifted
+  tests for those systems, and 7 root-level scratch scripts.
+- KEPT (alive, documented): `agent/loop.py` (OODA AgentLoop — powers autonomous.py Mission
+  runs; its self-heal/distributor hooks removed, `_run_health_check` is now a no-op hook),
+  `agent/pipeline.py` (wired into agent streaming behind should_use_pipeline).
+- Executor SELF_HEAL strategy degrades to one retry then abort (engine is gone).
+- `devices/__init__.py` now exports only the live pieces (agent_registry, device_credentials).
+
+**Tests: every drifted test repaired or deleted — suite is 100% GREEN for the first time:
+177 passed / 0 failed** (start of session: 134 passed / 33 failed). test_core rewritten to
+the registry/schema API, test_observability to `Tracer(name=)`/SpanEvent attrs, test_api to
+current routes (removed ones asserted 404), test_pairing_security's Fernet tests replaced by
+a module-gone guard.
+
+**CI:** new `.github/workflows/ci.yml` (pytest + Frontend tsc on push/PR to main);
+`deploy-render.yml` now RUNS THE TESTS FIRST and only triggers the Render deploy hook on green.
+
+**Remaining known-debt (honest list):** phone XHR stream cancel still flag-based (no
+xhr.abort()); rate limiter still per-process in-memory; Render free tier still sleeps
+(upgrade path documented in render.yaml); FreeLLM key rotation pending (dashboard action);
+approval UI beyond Mission screen pending; long-command job model (job-id + poll) pending —
+current execute path now waits correctly but holds one HTTP request.
+
+---
+
+## Agent skills
+
+### Issue tracker
+
+Issues, specs and tickets for this repo live as GitHub issues (via the `gh` CLI). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.

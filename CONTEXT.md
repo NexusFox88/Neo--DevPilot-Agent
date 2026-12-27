@@ -1,0 +1,79 @@
+# CONTEXT — Neo DevPilot domain glossary
+
+Vocabulary that tickets, tests, UI copy and code should share. When a term exists
+here, use it rather than a synonym. Add terms when a decision resolves one.
+
+## The pieces
+
+- **Backend** (a.k.a. server) — the FastAPI service on Render. The Phone app talks
+  to it over HTTP/SSE; the Laptop Agent talks to it over a WebSocket.
+- **Phone app** — the Expo/React Native client (Android first). Screens: Chat, IDE,
+  Files, Mission, Settings, Pairing.
+- **Laptop Agent** — the single-file Python script (`agent-installer/jarvis_agent.py`)
+  running on a paired Windows laptop. It executes what the Backend relays and must stay
+  self-contained (only `websockets` and `psutil`).
+- **Router** (FreeLLM router, `freellmapi/`) — the vendored OpenAI-compatible
+  multi-provider LLM proxy. A separate deployable from the Backend.
+- **Device** — one paired laptop, identified by its **Device id**.
+- **Device id** — the stable public identifier of a Device. Historically called
+  "pairing code" in code and stored in `~/.jarvis/pairing_code`; it is NOT a pairing code.
+- **Device token** — the 256-bit secret a Laptop Agent presents when it connects. Stored
+  hashed on the Backend. Proves the laptop is the Device that enrolled.
+- **Pairing code** — a short-lived (5 min), single-use code shown on the laptop and
+  exchanged for a Phone session after **Laptop consent**. Distinct from the Device id.
+- **Laptop consent** — the laptop user's explicit yes/no on a pairing request or a new
+  approved root.
+- **Phone session** — the revocable per-phone credential bound to exactly one Device,
+  issued after a successful pairing. Stored hashed on the Backend, in SecureStore on the
+  phone.
+- **Workspace** — a folder on the laptop the user opened (IDE / Files). It must sit
+  inside an **Approved root**.
+- **Approved root** — a directory the laptop user granted the Laptop Agent permission to
+  operate within. The containment boundary for every file operation and command cwd.
+
+## Talking to the laptop
+
+- **Protocol** — the WebSocket message protocol between Backend and Laptop Agent, versioned
+  by `protocol_version`. Both sides must negotiate a supported version at `register`.
+- **Capabilities** — the message types an agent handles and the Backend may send to it.
+  Negotiated at registration; enforced on both ends.
+- **Manual terminal** (human channel) — commands typed by the phone user in the IDE
+  terminal. Shell semantics, typo-guarded, granted separately on the laptop.
+- **Agent channel** — commands issued by an agent path rather than typed by a human.
+  Executed argv-only under the **Command policy**.
+- **Command policy** — the allowlist policy for agent-channel commands
+  (`security/command_policy.py`), applied on the server and re-checked on the laptop.
+- **Request id** — the server-minted correlation id on every command. The laptop dedupes
+  on it: a repeated id never runs twice.
+- **ToolInvoker** — the single gate every tool call passes through (schema →
+  authorization → risk → timeout → audit).
+
+## Coding runs
+
+- **Agent path** — **ReAct** (server-side loop over Router models using paired tools) or
+  **Claude Code** (delegates to the `claude` CLI on the laptop). **Jules** is dispatch-only
+  (opens a GitHub issue) and is not a coding-run path.
+- **Run** (coding run) — one delegated change: intent → work in a **Run worktree** →
+  **Proposal** → **Approval** → tests (**Repair** ≤ 2) → **Commit** decision → **Push**
+  decision. Identified by a **Run id**; every step is an ordered **Event**.
+- **Run worktree** — a disposable git worktree + branch (`jarvis/run-<id>`) at the
+  **Base revision** where a Run stages its edits. A Run never edits the user's working tree.
+- **Base revision** — the commit the Run worktree was created from.
+- **Proposal** — the patch (diff) + base revision + intended commands that a Run offers
+  for approval.
+- **Patch hash** — SHA-256 of the proposal patch. Together with the base revision it is
+  what an **Approval** is bound to; a changed patch makes the approval stale.
+- **Approval** — the phone user's approve / reject decision on a Proposal. Required for
+  both agent paths. Rejection changes nothing in the user's tree.
+- **Repair** — one re-attempt after feeding failed test output back to the model. At most
+  two per Run.
+- **Receipt** — what actually ran on the laptop for a Run: command, cwd, exit status,
+  duration.
+- **Undo** — reverting a Run's commit (before push) or removing its worktree.
+
+## LLM
+
+- **Model catalog** — the models the Router lists as enabled. A **verified** model also
+  passed a recent probe. The two are shown separately.
+- **Partial-stream failure** — an upstream failure after the first token. Surfaced
+  explicitly; never a silent truncation.

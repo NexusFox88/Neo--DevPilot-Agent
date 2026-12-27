@@ -28,7 +28,6 @@ logger = get_logger("jarvis.security")
 
 # Security headers
 API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
-DEVICE_TOKEN_HEADER = APIKeyHeader(name="X-Device-Token", auto_error=False)
 
 
 class RateLimiter:
@@ -216,39 +215,6 @@ async def verify_api_key(
     return True
 
 
-async def verify_device_token(
-    request: Request,
-    device_token: Optional[str] = Depends(DEVICE_TOKEN_HEADER),
-):
-    """
-    Verify device token and return the device.
-
-    Usage:
-        @app.get("/device/command")
-        async def device_command(device = Depends(verify_device_token)):
-            ...
-    """
-    if not device_token:
-        raise HTTPException(
-            status_code=401,
-            detail="Device token required. Set X-Device-Token header.",
-        )
-
-    from jarvis.devices.multi_device import get_device_registry
-
-    registry = get_device_registry()
-    device = registry.get_device_by_token(device_token)
-
-    if not device:
-        logger.warning(f"Invalid device token attempt from {request.client.host}")
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid device token.",
-        )
-
-    return device
-
-
 def hash_sensitive_data(data: str) -> str:
     """Hash sensitive data for logging (don't log raw tokens)."""
     return hashlib.sha256(data.encode()).hexdigest()[:16]
@@ -283,7 +249,6 @@ __all__ = [
     "RateLimiter",
     "IPWhitelist",
     "verify_api_key",
-    "verify_device_token",
     "get_rate_limiter",
     "get_ip_whitelist",
 ]

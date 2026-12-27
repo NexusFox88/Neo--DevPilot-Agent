@@ -23,6 +23,16 @@ class Settings(BaseSettings):
     api_port: int = Field(default=8000, description="API port")
     debug: bool = Field(default=False, description="Debug mode")
 
+    # CORS / docs exposure
+    cors_origins: str = Field(
+        default="",
+        description=(
+            "Comma-separated allowed CORS origins. Empty = decide automatically: "
+            "'*' when no API key is configured (dev), no browser origins when one is "
+            "(production). Native mobile apps are not affected by CORS."
+        ),
+    )
+
     # LLM Settings
     llm_provider: str = Field(default="freellm", description="LLM provider: freellm, ollama, copilot")
     ollama_host: str = Field(default="http://localhost:11434", description="Ollama server URL")
@@ -33,7 +43,7 @@ class Settings(BaseSettings):
     copilot_timeout: int = Field(default=120, description="Copilot CLI timeout in seconds")
 
     # FreeLLM Settings
-    freellm_api_key: str = Field(default="freellmapi-a6c26527f892a3d3f1041fbd3cf0bc459906a0307f79a537", description="FreeLLM API key")
+    freellm_api_key: str = Field(default="", description="FreeLLM API key")
     freellm_api_url: str = Field(default="https://neo-devpilot-agent.onrender.com/v1", description="FreeLLM API base URL")
     freellm_model: str = Field(default="auto", description="FreeLLM model to use")
 
@@ -107,8 +117,13 @@ def get_settings() -> Settings:
                 get_logger("jarvis.config").info(
                     "Runtime overrides from %s: %s", config_path, ", ".join(overrides)
                 )
-    except Exception:
-        pass
+    except Exception as e:
+        try:
+            get_logger("jarvis.config").warning(
+                "Failed to apply runtime overrides from %s: %s", config_path, e
+            )
+        except Exception:
+            pass
     return s
 
 

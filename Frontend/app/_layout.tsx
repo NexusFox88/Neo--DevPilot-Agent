@@ -10,6 +10,7 @@ import {
   ActivityIndicator,
   Alert,
   Modal,
+  DeviceEventEmitter,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../lib/theme';
@@ -231,6 +232,15 @@ export default function RootLayout() {
     setIsPaired(false);
     setLaptop(null);
   };
+
+  useEffect(() => {
+    // Settings' "Disconnect Laptop" emits this — swaps straight to the
+    // pairing screen with no app restart.
+    const sub = DeviceEventEmitter.addListener('jarvis-unpaired', () => {
+      void handleDisconnect();
+    });
+    return () => sub.remove();
+  }, []);
 
   if (isLoading) {
     return (

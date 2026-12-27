@@ -9,6 +9,7 @@ import {
   Alert,
   TextInput,
   Modal,
+  DeviceEventEmitter,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../../lib/theme';
@@ -44,15 +45,19 @@ export default function SettingsScreen() {
   // Modal states
   const [showFreellmModal, setShowFreellmModal] = useState(false);
   const [showServerUrlModal, setShowServerUrlModal] = useState(false);
+  const [showApiKeyModal, setShowApiKeyModal] = useState(false);
 
   // Input states
   const [freellmKeyInput, setFreellmKeyInput] = useState('');
   const [freellmUrlInput, setFreellmUrlInput] = useState('https://neo-devpilot-agent.onrender.com/v1');
   const [serverUrlInput, setServerUrlInput] = useState('');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [apiKeySet, setApiKeySet] = useState(false);
 
   useEffect(() => {
     loadStatus();
     loadAIStatus();
+    setApiKeySet(Boolean(configManager.apiKey));
   }, []);
 
   const loadStatus = async () => {
@@ -168,10 +173,26 @@ export default function SettingsScreen() {
     }
   };
 
+  const handleSaveApiKey = async () => {
+    const key = apiKeyInput.trim();
+    try {
+      await configManager.setApiKey(key);
+      setApiKeySet(Boolean(key));
+      setApiKeyInput('');
+      setShowApiKeyModal(false);
+      Alert.alert(
+        'Success',
+        key ? 'API key saved — it is sent with every request.' : 'API key cleared.'
+      );
+    } catch (error: any) {
+      Alert.alert('Error', error.message || 'Failed to save API key');
+    }
+  };
+
   const handleDisconnect = () => {
     Alert.alert(
       'Disconnect Laptop',
-      'Are you sure you want to disconnect from this laptop? You will need to restart the app and enter the pairing code again.',
+      'Are you sure you want to disconnect from this laptop?',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -180,6 +201,9 @@ export default function SettingsScreen() {
           onPress: async () => {
             await configManager.unpair();
             setDisconnected(true);
+            // Root layout listens for this and swaps to the pairing screen —
+            // no app restart needed.
+            DeviceEventEmitter.emit('jarvis-unpaired');
           },
         },
       ]
@@ -192,8 +216,15 @@ export default function SettingsScreen() {
         <Ionicons name="checkmark-circle" size={64} color={Colors.green} />
         <Text style={styles.disconnectedTitle}>Disconnected</Text>
         <Text style={styles.disconnectedText}>
-          Please close and reopen the app to pair with a new laptop.
+          You can now pair with a new laptop.
         </Text>
+        <TouchableOpacity
+          style={[styles.actionButton, { marginTop: 24, width: 260 }]}
+          onPress={() => DeviceEventEmitter.emit('jarvis-unpaired')}
+        >
+          <Ionicons name="link-outline" size={22} color={Colors.foreground} />
+          <Text style={styles.actionButtonText}>Pair a New Laptop</Text>
+        </TouchableOpacity>
       </View>
     );
   }
@@ -259,6 +290,24 @@ export default function SettingsScreen() {
                 </Text>
               </View>
             </View>
+          </View>
+          <View style={[styles.cardRow, { marginTop: 12 }]}>
+            <Ionicons name="key-outline" size={24} color={apiKeySet ? Colors.green : Colors.muted} />
+            <View style={styles.cardInfo}>
+              <Text style={styles.cardTitle}>API Key</Text>
+              <Text style={styles.cardSubtitle}>
+                {apiKeySet ? 'Configured — sent with every request' : 'Not set (only works if the server allows it)'}
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={styles.configButton}
+              onPress={() => {
+                setApiKeyInput('');
+                setShowApiKeyModal(true);
+              }}
+            >
+              <Ionicons name="create-outline" size={16} color={Colors.muted} />
+            </TouchableOpacity>
           </View>
         </View>
       </View>
@@ -441,6 +490,45 @@ export default function SettingsScreen() {
               </TouchableOpacity>
               <TouchableOpacity style={styles.modalButton} onPress={handleSaveServerUrl}>
                 <Text style={styles.modalButtonText}>Save URL</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* API Key Modal */}
+      <Modal visible={showApiKeyModal} transparent animationType="slide">
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalContent}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>API Key</Text>
+              <TouchableOpacity onPress={() => setShowApiKeyModal(false)}>
+                <Ionicons name="close" size={24} color={Colors.muted} />
+              </TouchableOpacity>
+            </View>
+            <Text style={styles.modalDescription}>
+              If the server requires authentication (JARVIS_API_KEY), enter the same key here.
+              It is stored securely on this device and sent with every request.
+            </Text>
+            <TextInput
+              style={styles.modalInput}
+              placeholder="Paste the server API key (leave empty to clear)"
+              placeholderTextColor={Colors.muted}
+              value={apiKeyInput}
+              onChangeText={setApiKeyInput}
+              secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                style={[styles.modalButton, styles.modalSecondaryButton]}
+                onPress={() => setShowApiKeyModal(false)}
+              >
+                <Text style={styles.modalSecondaryButtonText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.modalButton} onPress={handleSaveApiKey}>
+                <Text style={styles.modalButtonText}>Save</Text>
               </TouchableOpacity>
             </View>
           </View>

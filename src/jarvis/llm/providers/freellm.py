@@ -121,6 +121,33 @@ class FreeLLMClient(LLMClient):
             finish_reason=choice.get("finish_reason"),
         )
 
+    @staticmethod
+    def _api_messages(messages: list[dict], system: str | None) -> list[dict]:
+        """
+        Convert internal messages to API format.
+
+        Tool-loop messages (assistant turns carrying `tool_calls`, and
+        `tool`-role observations with their tool_call_id) MUST be forwarded
+        verbatim — flattening them to role/content made multi-turn tool loops
+        invisible to the model, so it re-asked instead of acting on results.
+        """
+        api_messages: list[dict] = []
+        if system:
+            api_messages.append({"role": "system", "content": system})
+        for msg in messages:
+            if msg.get("tool_calls") or msg.get("role") == "tool":
+                forwarded = {
+                    k: v for k, v in msg.items()
+                    if k in ("role", "content", "tool_calls", "tool_call_id", "name")
+                }
+                api_messages.append(forwarded)
+            else:
+                api_messages.append({
+                    "role": msg.get("role", "user"),
+                    "content": msg.get("content", ""),
+                })
+        return api_messages
+
     async def _chat_raw(
         self,
         messages: list[dict[str, str]],
@@ -134,15 +161,7 @@ class FreeLLMClient(LLMClient):
                 "FreeLLM API key not configured. Set JARVIS_FREELLM_API_KEY environment variable."
             )
 
-        api_messages = []
-        if system:
-            api_messages.append({"role": "system", "content": system})
-
-        for msg in messages:
-            api_messages.append({
-                "role": msg.get("role", "user"),
-                "content": msg.get("content", ""),
-            })
+        api_messages = self._api_messages(messages, system)
 
         model = kwargs.get("model", self.model)
         payload: dict[str, Any] = {
@@ -210,15 +229,7 @@ class FreeLLMClient(LLMClient):
                 "FreeLLM API key not configured. Set JARVIS_FREELLM_API_KEY environment variable."
             )
 
-        api_messages = []
-        if system:
-            api_messages.append({"role": "system", "content": system})
-
-        for msg in messages:
-            api_messages.append({
-                "role": msg.get("role", "user"),
-                "content": msg.get("content", ""),
-            })
+        api_messages = self._api_messages(messages, system)
 
         model = kwargs.get("model", self.model)
 
@@ -238,6 +249,14 @@ class FreeLLMClient(LLMClient):
                     "stream": True,
                 },
             ) as response:
+                # A failed stream (401/402/429/5xx) yields no `data:` lines —
+                # without this check the caller saw an empty completion that
+                # looked like success.
+                if response.status_code != 200:
+                    body = (await response.aread()).decode("utf-8", errors="replace")[:500]
+                    raise LLMResponseError(
+                        f"FreeLLM stream error: HTTP {response.status_code}: {body}"
+                    )
                 async for line in response.aiter_lines():
                     if line.startswith("data: "):
                         data = line[6:]
