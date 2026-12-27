@@ -197,8 +197,9 @@ print("Routed via:", resp.headers.get("x-routed-via"))
 **curl**
 
 ```bash
+# FREELLM_KEY is the key shown on the Keys page
 curl http://localhost:3001/v1/chat/completions \
-  -H "Authorization: Bearer freellmapi-your-unified-key" \
+  -H "Authorization: Bearer $FREELLM_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "auto",
