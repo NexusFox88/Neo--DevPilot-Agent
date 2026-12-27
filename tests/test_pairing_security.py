@@ -201,6 +201,20 @@ class TestPhoneDeviceBinding:
 # Lockdown surface
 # ─────────────────────────────────────────────────────────────────────────────
 
+
+def _route_paths(routes) -> set:
+    """Every mounted path, walking into nested routers. Newer FastAPI wraps a
+    lazily-included router in an `_IncludedRouter` that has `.routes` but no
+    `.path`, so a plain `{r.path for r in app.routes}` raises there."""
+    paths = set()
+    for r in routes:
+        path = getattr(r, "path", None)
+        if path is not None:
+            paths.add(path)
+        paths |= _route_paths(getattr(r, "routes", None) or [])
+    return paths
+
+
 class TestLockdown:
     def test_rce_routes_gone(self, client, no_api_key):
         for path in [
@@ -216,14 +230,14 @@ class TestLockdown:
         from jarvis.config import get_settings
         from jarvis.main import create_app
         app = create_app()
-        paths = {r.path for r in app.routes}
+        paths = _route_paths(app.routes)
         assert "/docs" not in paths
         assert "/openapi.json" not in paths
 
     def test_docs_enabled_in_open_dev_mode(self, no_api_key):
         from jarvis.main import create_app
         app = create_app()
-        paths = {r.path for r in app.routes}
+        paths = _route_paths(app.routes)
         assert "/docs" in paths
 
     def test_ssh_credential_store_removed(self):
