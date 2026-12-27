@@ -467,3 +467,19 @@ xhr.abort()); rate limiter still per-process in-memory; Render free tier still s
 (upgrade path documented in render.yaml); FreeLLM key rotation pending (dashboard action);
 approval UI beyond Mission screen pending; long-command job model (job-id + poll) pending —
 current execute path now waits correctly but holds one HTTP request.
+
+---
+
+## Agent skills
+
+### Issue tracker
+
+Issues, specs and tickets for this repo live as GitHub issues (via the `gh` CLI). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
