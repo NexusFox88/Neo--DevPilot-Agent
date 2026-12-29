@@ -33,6 +33,7 @@ from tests.redaction_fixtures import (
     WRONG_KEY,
     curl_user,
 )
+from tests.wire import SigningPeer
 
 #: 6 hex chars, as `secrets.token_hex(3).upper()` mints them. A Device id.
 DEVICE = "E69B43"
@@ -531,11 +532,11 @@ class TestAgentWebSocketLogLines:
 
     def test_error_text_from_the_laptop_is_redacted(self, client, no_admin_key, jarvis_logs):
         with client.websocket_connect("/api/v1/ws/agents/E69B43") as ws:
-            _register(ws)
-            ws.send_text(json.dumps({
-                "type": "error",
-                "error": f"git push failed for https://alice:{PASSWORD}@h/r.git",
-            }))
+            # Signed, as the Laptop Agent sends it — an unsigned frame is
+            # dropped by the gate before it reaches any log line (#24).
+            SigningPeer(_register(ws)).send(
+                ws, "error", error=f"git push failed for https://alice:{PASSWORD}@h/r.git",
+            )
 
         assert PASSWORD not in jarvis_logs.text
         assert "Agent error from LAPTOP-1: git push failed for https://alice:[REDACTED]@h/r.git" in jarvis_logs.text
@@ -546,8 +547,9 @@ class TestAgentWebSocketLogLines:
         token = device_credentials.enroll(DEVICE, "LAPTOP-1")
         try:
             with client.websocket_connect("/api/v1/ws/agents/E69B43") as ws:
-                assert _register(ws, token)["type"] == "registered"
-                ws.send_text(json.dumps({"type": "error", "error": f"auth failed for {token}"}))
+                registered = _register(ws, token)
+                assert registered["type"] == "registered"
+                SigningPeer(registered).send(ws, "error", error=f"auth failed for {token}")
 
             assert token not in jarvis_logs.text
             assert f"Agent error from LAPTOP-1: auth failed for {REDACTED}" in jarvis_logs.text

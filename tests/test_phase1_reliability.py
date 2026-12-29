@@ -324,9 +324,10 @@ class TestAgentExecuteEngine:
 
 
 class TestAgentNeverLogsItsKey:
-    """The agent puts the server API key in its WebSocket URL (?api_key=…).
+    """The agent's Admin key travels as the `X-API-Key` header of its
+    WebSocket handshake (#24) — it used to be the `?api_key=` of its URL.
     The laptop's console — often screenshotted or pasted into a chat — must
-    never show it, while the URL it connects with must keep it."""
+    never show it, and now neither must the URL it connects with."""
 
     KEY = "test-secret-key-123"
     HOST_AND_PATH = "neo-api-oths.onrender.com/api/v1/ws/agents/"
@@ -352,20 +353,24 @@ class TestAgentNeverLogsItsKey:
         ],
         ids=["refused", "timeout", "exception-echoes-the-url"],
     )
-    def test_connection_log_lines_strip_the_key(self, tmp_path, monkeypatch, capsys, exc_factory):
+    def test_connection_log_lines_never_show_the_key(self, tmp_path, monkeypatch, capsys, exc_factory):
         _mod, agent = self._agent(tmp_path, monkeypatch, exc_factory)
 
         assert asyncio.run(agent.connect()) is False
 
         out = capsys.readouterr().out
         assert self.KEY not in out
-        assert "api_key=[REDACTED]" in out
+        assert "api_key=" not in out  # the URL never carried it, so nothing echoes it
         # Still a useful line: it says which server and which path it tried.
         assert self.HOST_AND_PATH in out
 
-    def test_the_url_it_connects_with_still_carries_the_key(self, tmp_path, monkeypatch):
-        _, agent = self._agent(tmp_path, monkeypatch)
-        assert agent.ws_url.endswith(f"?api_key={self.KEY}")
+    def test_the_url_it_connects_with_carries_no_key(self, tmp_path, monkeypatch):
+        """The header is where the key goes (test_message_signing.py proves it
+        arrives there); the URL is something proxies and access logs keep."""
+        mod, agent = self._agent(tmp_path, monkeypatch)
+
+        assert "api_key" not in agent.ws_url and self.KEY not in agent.ws_url
+        assert agent.ws_url.endswith(f"/agents/{mod.PAIRING_CODE}")
 
     def test_without_a_key_the_url_and_log_are_untouched(self, tmp_path, monkeypatch, capsys):
         monkeypatch.delenv("JARVIS_API_KEY", raising=False)
