@@ -4,6 +4,7 @@ JARVIS Main Application.
 FastAPI application entry point.
 """
 
+import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -127,6 +128,10 @@ def create_app() -> FastAPI:
 
     # Include routers
     app.include_router(v1_router)
+    if os.getenv("HEXAGON_INSTANCE_ID"):
+        from jarvis.hexagon_bridge import install_local
+
+        install_local(app)
 
     # Include mobile compatibility routes at root level
     app.include_router(mobile_router, tags=["Mobile"])

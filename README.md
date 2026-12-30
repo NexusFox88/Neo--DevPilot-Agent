@@ -120,3 +120,5 @@ The default backend URL is defined once per platform, and
 `python -m pytest tests/ -q` runs the suite CI runs. The live smoke
 test is separate, because it boots a real server:
 `python scripts/smoke_phase0.py`.
+
+[Optional backend for resuming mobile task progress](docs/optional-run-replay.md)
