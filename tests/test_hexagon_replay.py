@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from jarvis import hexagon_bridge as bridge
+from tests.test_runs_stream import leaky_tool  # noqa: F401 - reuse the native stream fixture
 
 BASE = "/api/v1/mobile/project/hexagon"
 
@@ -220,3 +221,33 @@ def test_only_matching_interrupted_run_can_be_reconciled(history, with_admin_key
     assert phone.get(path + "/recovery").status_code == 404
     assert phone.post(path + "/reconcile", json=proof).status_code == 404
     job.reconcile.assert_called_once()
+
+
+def test_native_run_is_scoped_before_dispatch(
+    history, with_admin_key, admin_key, fresh_data_dir, leaky_tool
+):
+    from jarvis.storage import Database, RunRepository
+
+    phone, store = history
+    phone.headers["X-API-Key"] = admin_key
+    repo = RunRepository(Database(fresh_data_dir / "jarvis.db"))
+    run = repo.create("AB12CD", workspace="shop", intent="check the delivery fee", agent_path="react")
+    path = f"{BASE}/react/{run.id}"
+    body = dict(message=run.intent, workspace_root=run.workspace, pairing_code=run.device_id, run_id=run.id)
+
+    assert phone.post(f"{BASE}/react/{uuid4()}", json=body).status_code == 409
+    assert phone.post(path, json=body | {"pairing_code": "XY98ZZ"}).status_code == 404
+    assert phone.post(path, json=body | {"workspace_root": "other"}).status_code == 409
+    assert not store.mock_calls
+
+    complete = threading.Event()
+    job = store.track.return_value
+    job.finish.side_effect = lambda state: complete.set()
+    first = phone.post(path, json=body)
+    assert first.status_code == 202 and complete.wait(5)
+    assert phone.post(path, json=body).json() == first.json()
+    job.finish.assert_called_once_with("completed")
+    assert repo.get(run.id).status == "completed"
+    assert [event.type for event in repo.events(run.id)].count("tool_call") == 1
+    assert run.intent not in str(job.emit.call_args_list)
+    assert "README.md" not in str(job.emit.call_args_list)

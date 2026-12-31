@@ -14,6 +14,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from jarvis.api.middleware.auth import verify_admin_key
+from jarvis.core.identifiers import normalize_device_id
+from jarvis.storage.database import default_database
+from jarvis.storage.runs import RunRepository
 from jarvis.api.v1.mobile.agent_stream import AgentStreamRequest, agent_stream
 from jarvis.api.v1.mobile.external_agents import ClaudeCodeRequest, claude_code_stream
 
@@ -53,7 +56,12 @@ def install(app, client, history_error, *, instance: UUID, binding_key: bytes):
     async def worker(job, endpoint, request):
         # This owner runs even if the HTTP observer leaves. Never log upstream output.
         try:
-            response = await endpoint(request)
+            try:
+                response = await endpoint(request)
+            except HTTPException:
+                # A native validation refusal came before the stream opened.
+                await asyncio.to_thread(job.finish, "failed")
+                return
             ended = done = failed = False
             index = 0
             async for raw in response.body_iterator:
@@ -80,9 +88,12 @@ def install(app, client, history_error, *, instance: UUID, binding_key: bytes):
             log.warning("devpilot_run_needs_reconciliation")
 
     async def start(key, mode, request, endpoint):
+        # Before native runs existed, an unbound request had no run_id field.
+        # Keep the same binding so a retry after an upgrade finds its original job.
+        omit = {"run_id"} if mode == "react" and request.run_id is None else set()
         digest = hmac.new(
             binding_key,
-            mode.encode() + b"\0" + request.model_dump_json().encode(),
+            mode.encode() + b"\0" + request.model_dump_json(exclude=omit).encode(),
             hashlib.sha256,
         )
         try:
@@ -109,6 +120,16 @@ def install(app, client, history_error, *, instance: UUID, binding_key: bytes):
 
     @router.post("/react/{key}", status_code=202)
     async def react(key: UUID, request: AgentStreamRequest):
+        if request.run_id is not None:
+            # One phone run, one dispatch key. The native stream still owns its
+            # atomic pending -> running transition, events, approvals and receipts.
+            if key.hex != request.run_id:
+                raise HTTPException(409, "run_key_mismatch")
+            native = await asyncio.to_thread(RunRepository(default_database()).get, request.run_id)
+            if native is None or native.device_id != normalize_device_id(request.pairing_code):
+                raise HTTPException(404, "unknown_device_run")
+            if native.agent_path != "react" or native.workspace != request.workspace_root:
+                raise HTTPException(409, "run_scope_mismatch")
         return await start(key, "react", request, agent_stream)
 
     @router.post("/claude/{key}", status_code=202)

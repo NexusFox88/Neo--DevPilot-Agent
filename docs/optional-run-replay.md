@@ -13,11 +13,17 @@ Start a [local Hexagon control plane](https://docs.hexagon.autos/en/start/local)
 
 Restart the backend. Leave `HEXAGON_INSTANCE_ID` unset to disable the routes and skip the SDK import. Only the backend needs the SDK.
 
+## Already opened a ReAct run?
+
+Reuse the ID returned by `POST /api/v1/runs`. Send it as both `run_id` in the ReAct body and the UUID at the end of the optional route. Pass the original device ID as `pairing_code` and its workspace as `workspace_root`. Submit through one route only. The native stream still claims the run and owns its events, approvals and receipts. The optional worker consumes that stream after the phone disconnects.
+
+Keep the two cursors separate. Use the native ID with `GET /api/v1/runs/{id}?after_seq=…` for step details. The optional route returns a different handle for its progress stream. An admin checking an interrupted edit must still verify the laptop receipt. A completed progress stream cannot prove an edit landed.
+
 ## Submit once and reconnect
 
 Use the existing authenticated HTTP client with the `X-API-Key` header. All paths below are relative to `/api/v1/mobile/project/hexagon`.
 
-1. Save a fresh UUID with the task before submitting. POST the usual agent-stream body to `/react/{uuid}` or the claude-code-stream body to `/claude/{uuid}`. A 202 returns `{"run":"…"}`. Save that run ID. A lost acknowledgment can be reconciled with the identical request and UUID. Changed input or mode returns 409.
+1. If you have no native run, save a fresh UUID with the task before submitting. POST the usual agent-stream body to `/react/{uuid}` or the claude-code-stream body to `/claude/{uuid}`. A 202 returns `{"run":"…"}`. Save that run ID. A lost acknowledgment can be reconciled with the identical request and UUID. Changed input or mode returns 409.
 2. GET `/{run}/stream`. Each SSE frame carries an `id` and a JSON object with `id` and `type`. Commit the saved cursor and the corresponding view together. Reconnect with `Last-Event-ID` set to the last committed ID. A 204 means the finished run has no more events.
 3. For JSON, GET `/{run}/events?after=0`. Fetch subsequent pages using the last saved ID. Stop on `run.completed`, `run.failed` or `run.cancelled`. An empty page alone does not prove completion.
 
