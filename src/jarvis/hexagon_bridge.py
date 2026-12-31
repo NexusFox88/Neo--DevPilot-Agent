@@ -6,17 +6,28 @@ import hmac
 import json
 import logging
 import os
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from jarvis.api.middleware.auth import verify_admin_key
 from jarvis.api.v1.mobile.agent_stream import AgentStreamRequest, agent_stream
 from jarvis.api.v1.mobile.external_agents import ClaudeCodeRequest, claude_code_stream
 
 log = logging.getLogger(__name__)
+
+
+class CheckedEffect(BaseModel):
+    """References to the operator's stop record and a separate effect receipt."""
+
+    model_config = ConfigDict(extra="forbid")
+    after: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
+    outcome: Literal["applied", "not_applied"]
+    stop_id: UUID
+    receipt_id: UUID
 
 
 def install_local(app):
@@ -37,7 +48,7 @@ def install(app, client, history_error, *, instance: UUID, binding_key: bytes):
         prefix="/api/v1/mobile/project/hexagon",
         dependencies=[Depends(verify_admin_key)],
     )
-    active = set()
+    active = {}
 
     async def worker(job, endpoint, request):
         # This owner runs even if the HTTP observer leaves. Never log upstream output.
@@ -92,8 +103,8 @@ def install(app, client, history_error, *, instance: UUID, binding_key: bytes):
                 raise HTTPException(503, "check_existing_run") from None
         else:
             task = asyncio.create_task(worker(job, endpoint, request))
-            active.add(task)
-            task.add_done_callback(active.discard)
+            active[job.id] = task
+            task.add_done_callback(lambda _: active.pop(job.id, None))
         return {"run": job.id}
 
     @router.post("/react/{key}", status_code=202)
@@ -103,6 +114,66 @@ def install(app, client, history_error, *, instance: UUID, binding_key: bytes):
     @router.post("/claude/{key}", status_code=202)
     async def claude(key: UUID, request: ClaudeCodeRequest):
         return await start(key, "claude", request, claude_code_stream)
+
+    async def inspect_job(run):
+        record = await asyncio.to_thread(client.external_run, str(run))
+        if record["executor"] != executor:
+            raise HTTPException(404, "unknown_job")
+        job = await asyncio.to_thread(client.tracked, str(run))
+        return job, await asyncio.to_thread(job.recovery)
+
+    def unavailable(exc):
+        if getattr(exc, "status", None) == 404:
+            return HTTPException(404, "unknown_job")
+        if getattr(exc, "status", None) == 409:
+            return HTTPException(409, "check_existing_run")
+        return HTTPException(503, "history_unavailable")
+
+    @router.get("/{run}/recovery")
+    async def recovery(run: UUID, response: Response):
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            _, point = await inspect_job(run)
+        except (OSError, ValueError, history_error) as exc:
+            raise unavailable(exc) from None
+        proof = point["resolution"]
+        return {
+            "run": str(run),
+            "after": point["after"],
+            "state": point["state"],
+            "last_type": point["last_type"],
+            "outcome": proof["outcome"] if proof else None,
+        }
+
+    @router.post("/{run}/reconcile")
+    async def reconcile(run: UUID, checked: CheckedEffect):
+        if str(run) in active:
+            raise HTTPException(409, "worker_still_active")
+        try:
+            job, point = await inspect_job(run)
+            # A lost acknowledgment can be retried only with the original evidence.
+            if point["resolution"] is not None:
+                if point["resolution"] != checked.model_dump(mode="json"):
+                    raise HTTPException(409, "check_existing_run")
+            elif (
+                point["after"] != checked.after
+                or point["last_type"] != "agent.tool_call"
+                or point["state"] not in ("running", "cancelling")
+            ):
+                raise HTTPException(409, "check_existing_run")
+            else:
+                await asyncio.to_thread(
+                    job.reconcile,
+                    point,
+                    outcome=checked.outcome,
+                    receipt_id=checked.receipt_id,
+                    stop_id=checked.stop_id,
+                )
+            return {"run": str(run), "state": "failed", "outcome": checked.outcome}
+        except ValueError:
+            raise HTTPException(400, "invalid_evidence") from None
+        except (OSError, history_error) as exc:
+            raise unavailable(exc) from None
 
     async def page(run, after):
         try:

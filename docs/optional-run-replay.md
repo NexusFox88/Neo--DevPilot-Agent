@@ -21,4 +21,17 @@ Use the existing authenticated HTTP client with the `X-API-Key` header. All path
 2. GET `/{run}/stream`. Each SSE frame carries an `id` and a JSON object with `id` and `type`. Commit the saved cursor and the corresponding view together. Reconnect with `Last-Event-ID` set to the last committed ID. A 204 means the finished run has no more events.
 3. For JSON, GET `/{run}/events?after=0`. Fetch subsequent pages using the last saved ID. Stop on `run.completed`, `run.failed` or `run.cancelled`. An empty page alone does not prove completion.
 
-The timeline holds event types only. Prompts, tokens, file contents and tool results stay out of it. The background task survives a phone disconnect but runs in the backend process. If the backend dies, a stream ends unexpectedly or a write times out, inspect the existing job and laptop workspace before acting. A claim without a confirmed finish may already have changed files. Do not resubmit under a fresh UUID to force a retry. This adapter does not implement laptop action reconciliation or confirmed cancellation.
+The phone sees event types, not prompts, tokens, file contents or tool results. A disconnect leaves the task running in the backend process.
+
+## The laptop died during an edit
+
+Read `GET /{run}/recovery` under the same route prefix. A final `agent.tool_call` means the tool started. It tells you nothing about whether the file changed. Keep the original job ID. A new one could apply the edit twice.
+
+For a single-owner backend, an admin can close an interrupted run after checking **both** records below.
+
+- Confirm the original worker and any child writers have stopped on every host. Save the supervisor record under a UUID.
+- Check the exact operation at that checkpoint against a durable workspace receipt. Save the verified result under a different UUID. A missing receipt or a timeout leaves the outcome unknown. In that case leave the run open.
+
+Send `POST /{run}/reconcile` with the original `after` string, `stop_id`, `receipt_id` and `outcome` (`applied` or `not_applied`). Keep the records private. The endpoint trusts the admin to verify them. It checks the local task list and the checkpoint, but cannot tell whether a worker on another host is alive. If the response is lost, resend the identical body. On 409 read the timeline again and investigate.
+
+The workflow ends as `failed` because the agent was interrupted. The recovery view reports the edit separately. No command runs and no edit is undone. This endpoint cannot cancel a worker.

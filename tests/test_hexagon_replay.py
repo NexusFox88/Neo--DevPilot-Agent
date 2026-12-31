@@ -175,3 +175,48 @@ def test_failed_or_truncated_stream_never_reports_success(
         job.finish.assert_called_once_with("failed")
     else:
         job.finish.assert_not_called()
+
+
+def test_only_matching_interrupted_run_can_be_reconciled(history, with_admin_key, admin_key):
+    phone, store = history
+    phone.headers["X-API-Key"] = admin_key
+    job = store.tracked.return_value
+    job.id = str(uuid4())
+    point = {
+        "run_id": job.id,
+        "after": "3",
+        "state": "running",
+        "last_type": "agent.tool_call",
+        "resolution": None,
+    }
+    job.recovery.return_value = point
+    path = f"{BASE}/{job.id}"
+    proof = {
+        "after": "3",
+        "outcome": "applied",
+        "stop_id": str(uuid4()),
+        "receipt_id": str(uuid4()),
+    }
+    assert phone.get(path + "/recovery").json()["outcome"] is None
+    assert phone.post(path + "/reconcile", json={**proof, "after": "2"}).status_code == 409
+    assert phone.post(path + "/reconcile", json={**proof, "path": "/tmp"}).status_code == 422
+    assert phone.post(path + "/reconcile", json={**proof, "outcome": "unknown"}).status_code == 422
+    point["last_type"] = "agent.progress"
+    assert phone.post(path + "/reconcile", json=proof).status_code == 409
+    point["last_type"] = "agent.tool_call"
+    job.reconcile.assert_not_called()
+    reply = phone.post(path + "/reconcile", json=proof)
+    assert reply.json() == {"run": job.id, "state": "failed", "outcome": "applied"}
+    point.update(state="failed", resolution=proof, after="4", last_type="run.failed")
+    assert phone.post(path + "/reconcile", json=proof).json() == reply.json()
+    job.reconcile.assert_called_once()
+    assert (
+        phone.post(path + "/reconcile", json={**proof, "outcome": "not_applied"}).status_code == 409
+    )
+    loaded = phone.get(path + "/recovery")
+    assert loaded.json()["outcome"] == "applied"
+    assert proof["stop_id"] not in loaded.text and proof["receipt_id"] not in loaded.text
+    store.external_run.return_value["executor"] = "another-installation"
+    assert phone.get(path + "/recovery").status_code == 404
+    assert phone.post(path + "/reconcile", json=proof).status_code == 404
+    job.reconcile.assert_called_once()
