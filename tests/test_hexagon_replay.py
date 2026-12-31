@@ -111,6 +111,31 @@ def test_replay_is_scoped_and_exclusive(history, with_admin_key, admin_key):
     store.external_events.assert_not_called()
 
 
+def test_relaunch_with_a_cursor_ahead_of_the_saved_timeline(history, with_admin_key, admin_key):
+    phone, store = history
+    phone.headers["X-API-Key"] = admin_key
+    run = str(uuid4())
+    path = f"{BASE}/{run}/events"
+    retained = [{"id": str(i), "type": "agent.progress"} for i in range(1, 13)]
+    retained[-1]["type"] = "run.completed"
+
+    def page(run_id, *, after):
+        assert run_id == run
+        return {"events": retained[int(after) :]}
+
+    store.external_events.side_effect = page
+    # The stream delivered eight events, but only six rows made it to disk.
+    saved = retained[:6]
+    stale = phone.get(path, params={"after": "8"}).json()["events"]
+    assert [row["id"] for row in stale] == ["9", "10", "11", "12"]
+    for prefix in (saved, []):
+        params = {"after": prefix[-1]["id"]} if prefix else {}
+        reply = phone.get(path, params=params)
+        assert reply.status_code == 200
+        assert prefix + reply.json()["events"] == retained
+    store.track.assert_not_called()
+
+
 def test_uncertain_claim_does_not_start_or_retry(history, with_admin_key, admin_key, monkeypatch):
     phone, store = history
     phone.headers["X-API-Key"] = admin_key
