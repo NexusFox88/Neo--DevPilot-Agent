@@ -475,7 +475,6 @@ xhr.abort()); rate limiter still per-process in-memory; Render free tier still s
 approval UI beyond Mission screen pending; long-command job model (job-id + poll) pending —
 current execute path now waits correctly but holds one HTTP request.
 
----
 
 ### Session 7 — v1 plan → tickets → sub-agent implementation (waves 1–2); deploys made manual
 
@@ -532,7 +531,8 @@ What matters when resuming, per area:
   emits an SSE `error` and never saves an error as the answer; verified models carry
   `verified_at` (in-Router probe, ≤ 12 requests/day, `MODEL_VERIFY_*`); `GET /project/ai/models`
   + IDE picker. **Deploy the Router BEFORE or with the backend.**
-- **Protocol 3** (#52): `devices/protocol.py` — the version gate runs BEFORE enrollment (a
+- **Protocol handshake** (#52, at protocol 3 then — **protocol 4 since PR #56**):
+  `devices/protocol.py` — the version gate runs BEFORE enrollment (a
   refused agent is never issued a token), declared capabilities are stored and echoed, an
   undeclared type is refused (`unsupported_capability`), `cwd` is absolute, re-register is
   atomic per device (old waiters settled with `agent_replaced`, old socket closed after the
@@ -543,8 +543,8 @@ What matters when resuming, per area:
   signature → sequence → clock; `hmac_strict` defaults ON; the agent's `_verify_inbound`
   mirrors it and keeps a 256-id request ledger (a repeated `execute` never runs twice);
   `websocket_url` refuses clear-text to any non-loopback host; the Admin key travels in the
-  `X-API-Key` header. **Transitional: a signed frame without `seq` is still accepted — #57.**
-  `AGENT_VERSION` 3.1.0.
+  `X-API-Key` header. ~~Transitional: a signed frame without `seq` is still accepted — #57.~~
+  **Closed in PR #56: protocol 4 refuses it on both sides, with no setting** (see below).
 - **Redaction** (#53): `security/redact.py` — `redact(text)` (anchored shapes + registered
   secrets via `register_secret`), `redact_obj(value)` (walks parsed structures, masks values
   under credential-named keys), ONE `logging.Filter`, ONE `sse_frame` builder for every
@@ -557,12 +557,243 @@ What matters when resuming, per area:
   `Frontend/.nvmrc` 24. **The next deploy is a PRODUCTION upgrade** (starlette 0.x → 1.x,
   openai 2.x → 3.x, Python 3.11 → 3.12): smoke-test LLM/SSE paths after deploying.
 
+#### #25 + #57 — On-laptop enforcement and the required sequence (PR #56, ready for review; NOT merged)
+
+Finished after a usage-limit cut-off: the first agent's seven commits, its WIP refactor
+(kept — verified behaviour-preserving: 670/0 on its base with it, the same count as without),
+a merge of `main` (#53/#54/#55/#61) and the protocol-4 sequence rule; then a review round
+(below) that closed real bypasses the reviewers reproduced, a micro-round that closed the
+`.git` gap, and a merge of `main` again (#63). **Suite on the branch: 1620 passed / 0
+failed on Windows; on Linux 1615 passed + 5 skipped** (the Windows-only junction, findstr
+and PATHEXT probes) — on a real Linux checkout in WSL (the venv is built from
+`requirements-dev.lock`; `/tmp` does not survive a reboot, so expect to rebuild it).
+
+**Protocol 4** (both sides; a protocol-3 agent is denied at register and told to update).
+The Laptop Agent no longer trusts the Backend's classification; it enforces the laptop
+user's own policy from `~/.jarvis/approved_roots.json` (`{"roots": [...], "grants": [...]}`),
+edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | --revoke`
+(these touch the file and exit) and re-read on every request.
+
+- **Every command names its origin.** `origin: "agent"` carries `argv` (optional `cwd`,
+  `stdin`); `origin: "human"` carries `command` (the phone's manual terminal line). The
+  laptop refuses a frame that mixes them or omits the origin (`invalid_request`).
+- **Agent channel on the laptop:** argv, no shell (`_resolve_program`, over absolute PATH
+  entries only, the PATHEXT forms before the bare name — `code` and `npm` are POSIX shell
+  scripts without their extension, which Windows cannot run — → `create_subprocess_exec`),
+  after a mirror of the Backend's allow-list /
+  grant-gated set / denied interpreters / metachar sets / git rules
+  (`tests/test_agent_enforcement.py::TestCommandPolicyMirror` fails on drift). A program is
+  matched by its **bare name only** — an `argv[0]` holding `/`, `\` or `:` is refused (a
+  path inside a root is a file the model wrote). `cd`/`echo`/`dir`/`type` are cmd builtins on
+  Windows and are NOT executables → `spawn_failed`; use the file tools. An agent-channel
+  command needs a cwd inside an approved root. The program is resolved at authorisation, and
+  when it resolved to a `.cmd`/`.bat` shim an argument holding `"` is refused (cmd.exe
+  re-parses the line it hands the shim).
+- **Manual terminal:** shell string as typed, needs `--grant manual_terminal`
+  (`grant_required` otherwise), logged `origin: human` in `~/.jarvis/audit.log`.
+- **Containment** (`resolve_in_approved_root`): lexical pass (drive/UNC by shape,
+  `..`-collapsed, Windows case-insensitive with an ASCII-only fold, trailing-dot/space and
+  `.. `-style components refused) AND a realpath pass on the laptop (junction/symlink out of
+  a root → `workspace_not_approved`). Every file op, every search hit and every cwd goes
+  through it. Review round: a laptop operates only on paths in **its own grammar** (on
+  Windows a leading-slash path is a drive-less Windows path, refused; a POSIX-spelled root
+  used to skip the realpath pass), `~/.jarvis` is **unreachable** whatever the roots say (the
+  policy file was model-writable through `--allow ~`), and when `realpath` raises nothing is
+  allowed (it used to fail open). The system-prefix write block-list is gone.
+- **Server:** `AgentRegistry._command_frame` builds every command frame (both channels,
+  plain and streaming) and is where the command policy meets the wire;
+  `send_argv_to_agent` / `stream_argv_to_agent` are the only way onto the agent channel,
+  `send_command_to_agent` / `stream_command_from_agent` the manual terminal only, and the
+  public `send_agent_request` **refuses** `execute` / `execute_stream` (`invalid_request`) —
+  it used to put any frame on the wire, signature included. Every frame leaves through
+  `send_frame` — never a raw socket write (the AST guard in `test_message_signing.py` counts
+  every send method against a per-module allow-list). Free text goes in `stdin` (Claude's
+  prompt, Jules's issue via `gh api --input -`, IDE commit via `git commit -F -`).
+  `canonicalize_for_shell` is deleted — no string ever reaches a shell.
+- **Two gates, one helper each:** `api/manual_terminal.py::manual_terminal_check` (the
+  direct route and both pairing routes; the copies had drifted) and
+  `protocol.laptop_refusal` (every sender that relays what the laptop said).
+  `tests/test_one_gate.py` fails on a second copy.
+- **`gh` and `claude`** pass the Backend's allow-list (`LAPTOP_GRANT_GATED`) and are gated on
+  the laptop by `--grant github_cli` / `--grant claude_code`.
+- **An approved root alone runs NO code (review round).** Every program that executes code
+  or commands through its arguments — 37 **code runners** (23 programs are data-only): interpreters, package managers,
+  build tools, containers, test runners, config-loading tools, and `env` (which runs the
+  program it is given) — is `grant_required` until the laptop user grants `run_code`
+  (`--allow <dir>` alone lets the model run NO code; `--grant run_code` lets it run code as
+  your user — approved roots confine file operations, not code; #34 is the intended gate).
+  `CODE_RUNNERS` in `command_policy.py` is the single list; a pin fails if a program in the
+  base list is neither data-only nor a runner, and if a runner has no test row.
+- **Timeouts** clamped to 1..600 s on both sides (`protocol.clamp_timeout`,
+  agent `_clamp_timeout`); the defaults differ (server 60 s, laptop 120 s).
+- **git** refuses the arguments through which it runs a program, goes elsewhere, or reads a
+  file of the model's as its own (`GIT_*` in `command_policy.py`, mirrored, run through
+  both): global options before the subcommand (`-c`, `--config-env`, `-C`, `--git-dir`,
+  `--work-tree`, `--exec-path`); `--upload-pack`, `--receive-pack`, `--exec`, `--template`,
+  `--separate-git-dir` and `--unsafe-paths` wherever they appear; `clone -c|--config|-u` and
+  `ls-remote -u` after the subcommand; `difftool`/`mergetool`/`filter-branch`; any
+  `credential*` subcommand; `bisect run`, `rebase --exec|-x`, `submodule update|foreach`,
+  `grep -O|--open-files-in-pager`; an `ext::` URL. **`git config` only reads**: every option
+  must be in `GIT_CONFIG_READ_OPTIONS` with at most one key after it (two with `--get*`).
+  A short option's value may be attached (`-xwhoami`) and a long option may be given by its
+  unambiguous start (`push --exe=`) — `_option_named` matches both.
+- **The other allow-listed programs** get the same question (`PROGRAM_REFUSED_OPTIONS` +
+  `PROGRAM_REFUSED_BECAUSE`, mirrored): `find` `-exec|-execdir|-ok|-okdir` (a program) and
+  `-delete`; `curl -K|--config` and `wget -e|--execute` (settings of the model's, an output
+  path among them); `code`/`cursor` `--install-extension`, `--extensions-dir`,
+  `--user-data-dir`, `--extensionDevelopmentPath` (an extension is a program).
+- **Git's own directory is protected (micro-round, closes the `.git` gap).** `git` is
+  allow-listed and runs what it finds in `.git/`, so `file_write .git/hooks/pre-commit` and
+  a later `git commit` was code execution with no grant — for the laptop user too. The
+  laptop refuses every write into it with `protected_path` (`protocol.PROTECTED_PATH`,
+  relayed like the laptop's other refusals) and an audit row: by **name** — any path with a
+  `.git` component, at any depth, case-blind, judged on the spelling asked for and on the
+  real path (a link into it, Windows' 8.3 name `GIT~1`); by **contents** — nothing is
+  written below a directory holding git's HEAD, objects and refs, whatever it is called
+  (`--separate-git-dir`; `is_git_directory` is git's own test). `.git/config` is not read
+  either (a remote URL can carry a credential; `file_search` returns no line of it); other
+  reads are. An agent-channel command's **cwd and every argument** are judged the same way
+  (`curl -o .git/hooks/x`, `git log --output=.git/x`, an attached `-o.git/x`, a relative
+  `../gitdata/hooks/x`) — the name rule on the Backend too (one table, `GIT_NAMES`). The
+  manual terminal is untouched. The agent has no rename/move/delete: `file_write` is its
+  only mutating operation.
+- **The audit trail holds no secret.** Everything the agent writes about a command — console
+  line, `command` row, `command_refused` row — goes through `_redact_text`: URL credentials,
+  a value assigned to a credential-bearing name or passed to such a flag, an authorization
+  header, a bearer token, a token known by its prefix. Anchored, never by length (a commit
+  SHA stays readable). Every refusal is written, the five file handlers' too (`file_refused`).
+- **file_search** names the query as a pattern (`-e`, then `--` before the path): a bare
+  `--pre=cmd.exe` made ripgrep launch cmd.exe on every file. findstr has no such form and
+  re-parses its command line, so a query it would read as a switch, or that holds `"` or `\`,
+  is refused.
+- **The sequence is required (#57).** Protocol 4 carries signing, the two channels AND this
+  rule; nothing was ever deployed, so there was no transition to keep. `verify_frame` and the
+  agent's `_verify_inbound` refuse a signed frame with no `seq` as `bad_sequence`,
+  unconditionally — there is no setting on either side. Counted per reason and logged by
+  type and reason, never by payload; like a replay, it gets no reply. `sign_message` takes a
+  required integer `seq` and raises on anything else, so the Backend cannot build one. In a
+  test, `tests/wire.signed(secret, None, …)` builds that frame by hand.
+- **Agent tests sign their frames and use one request id per request** (#55's note). A test
+  that types a shell line sends `origin: "human"` and grants the terminal
+  (`mod.main(["--grant", "manual_terminal"])`); a repeated request id is answered from the
+  ledger instead of running.
+
+**Review round (after the two-axis review of `a87be17`, 2026-12-31).** Both axes passed with
+fixes; every item was closed test-first and committed as its own green slice. The reviewers
+reproduced each bypass and the pins reproduce them too, end to end: `file_write evil.py` then
+`[python, evil.py]` reading a file outside the root (`run_code`); the policy file written by
+the model through `--allow ~` (own directory unreachable); a planted `<root>\tools\npm.cmd`
+matching the allow-list as `npm` (bare names only); `.\python.exe.CMD` planted where the agent
+was started (PATH entries only); `--pre=cmd.exe` as a search query (ripgrep launched cmd.exe;
+named as a pattern now); a junction reached through a POSIX-spelled root; `realpath` raising
+(let through; fails closed now); passwords in `audit.log`; `send_agent_request` putting a raw
+command frame on the wire; both channels in one frame (argv won by silence); `platform:
+"Windows"` read as POSIX; a `TypeError` on `cwd=123`; two gates with drifted copies; a socket
+guard that saw one method. Suite 989 → 1237.
+
+**Micro-round (2026-12-31, after 1237): the `.git` gap and a sweep of the same shape.**
+The `.git` gap was flagged here before anyone had to find it; the rule for the round was
+that its class — a file the model can write inside an approved root, and an allow-listed
+program that executes, sources or copies it — cannot ship as a follow-up. Closed, each
+test-first, each its own commit: (1) git's own directory, protected (the bullet above);
+(2) `git config include.path <file in the work tree>`, which passed the key block-list and
+had git read the model's file as configuration on every later command — `git config` only
+reads now, and the key lists (`GIT_CONFIG_REFUSED_PREFIXES/SUFFIXES`) are gone, since a
+list of "the keys that run a program" is a list of what one happened to think of
+(`filter.*.process`, `diff.*.textconv` were not on it either, and `-f <file> alias.x cmd`
+hid the key from it); (3) `git init|clone --template=<dir>` copied hooks of the model's
+into a new repository's `.git/hooks`; (4) `git rebase -xwhoami` ran — the pair rule
+matched the option exactly, and a short option takes its value attached; the program-
+naming options were only looked for before the subcommand (`clone -c`, `fetch
+--upload-pack`), and long options take their unambiguous start (`push --exe=`);
+(5) `find -exec`/`-delete`, `curl -K`, `wget -e`, `code|cursor --install-extension`
+`--extensions-dir` `--user-data-dir` `--extensionDevelopmentPath`. What the sweep found
+and did NOT close is recorded in PR #56's Follow-ups under #64, one line per program
+(the hooks, aliases and editor the laptop USER installed run on model-issued git commands;
+argv-named writes outside the roots; reads anywhere, `printenv` first; network egress;
+`git daemon`/`serve`/`instaweb`; `code --inspect-brk`; what VS Code does with an untrusted
+folder, with the docs as the source). Two fixes fell out of the new pins: a URL argument
+taken as a path made Windows answer "invalid name", which the contents rule took for
+"cannot tell" and refused `curl -o out.txt https://h/x`; and `_resolve_program` tried the
+bare name before PATHEXT, so on Windows it handed the POSIX shim (`code`, `npm`) to
+CreateProcess — "not a valid Win32 application" for every `code` and `npm` on the agent
+channel. Suite 1237 → 1432.
+
+**Gotchas learned:** `@dataclass` in the agent file needs real (non-string) annotations — the
+test loader imports it under a name absent from `sys.modules`. The app lifespan
+(`set_runtime_ai_provider`) writes the session home's `llm_runtime.json`, so
+`test_home_isolation`'s "file absent" assertion is order-dependent — keep app-starting
+tests in files that sort after it. Python 3.14 `ntpath.isabs(r"\foo")` is False; Win32
+strips trailing dots/spaces per component; `os.path.realpath` resolves junctions and 8.3
+names but may return a `\\?\` prefix. **A merge auto-resolves into semantic breaks:** git
+took the branch's `_sse(...)` call in `external_agents.py` after #53 had deleted the
+helper — a `NameError` at runtime, in a hunk nobody had to resolve. After any merge, grep
+the auto-merged files for symbols the other side removed, and run the whole suite before
+committing the merge. Line endings are per-file here (CRLF and LF both committed): edit on
+bytes or with a tool that preserves them. `scripts/smoke_phase0.py` boots the real app —
+run it with HOME/USERPROFILE at a scratch dir (verified 2026-12-31: it writes a 32-byte
+`llm_runtime.json` wherever HOME points). **Tests written on this Windows box had only ever
+run here until CI took them to Linux:** three shell-syntax examples were cmd.exe's (`%`, `!`,
+`^`) and ran as plain arguments on POSIX, a remediation path is bare there where it is quoted
+here, and a contained Windows path fed to `file_write` created files *named* `C:\Users\…`
+in the current directory. Write host-independent tests (name the platform's set explicitly;
+keep a handler's filesystem work under `tmp_path`), and before pushing, run the suite on
+Linux — WSL Ubuntu with the hashed dev lockfile in a throwaway venv works; `git ls-files`
+cannot resolve a Windows-created worktree there, so #61's tree-scanning guards are the one
+expected failure. **Run the Linux suite on a real Linux checkout instead** (a
+`git clone --no-local --depth 1 -b <branch> file:///mnt/c/<repo>` into WSL's `/tmp`, the
+venv's `bin` on `PATH` — a bare `python` is otherwise not found): then the tree-scanning
+guards run for real too, and they matter, since three more were added this round.
+
+**Lessons from the review round:** a red run can be more real than intended — the pre-fix
+probe for `run_code` actually ran `npm install` and `npx evil` on this machine (they are
+installed here); pick probe arguments that are harmless if the gate is broken. A pin that only
+inspects lines shaped the right way skips the drifted line and passes (the README/installer
+sync pin did); find every candidate first, then judge each. A pin whose outcome depends on
+which tool is installed proves nothing — plant a fake tool that records its argv. A row meant
+to pin git rules must hold no shell syntax, or the metacharacter screen refuses it first. This
+shell (Git Bash via the harness) halves backslashes inside a quoted heredoc: write scratch
+scripts with a file, never a heredoc regex. The tree-scanning helpers see tracked files
+only — stage a new module before trusting a guard that should name it. Several `realpath`
+forms are best checked against the file's bytes (`AUDIT_FILE.read_bytes()`), not a parser.
+
+**Lessons from the micro-round:** the target of a git directory is found by what git
+itself requires of one (`is_git_directory`: HEAD, objects, refs), not by following a
+`.git` file — the file's target can be anywhere, and only the common directory holds what
+runs. A name rule on the string is not enough where the filesystem has a second name for a
+directory: Windows gives `.git` the 8.3 name `GIT~1`, and only the real path says so. When
+every argument is taken as a path, decide what "nothing by that name" means on the host
+(WinError 123/161/206) before deciding to fail closed, or the first URL refuses the
+command. A red run reaches the spawn: `code --install-extension` ran (and failed only
+because of the shim bug) — harmless arguments first, always.
+
+**Open:** argv arguments are not root-contained (only `cwd` is), so a data-only program can
+still read or write outside the roots (`cat`, `curl -o`, `git clone <dir>`), `printenv`
+prints the environment, and the hooks, aliases and editor the laptop user installed run on
+model-issued git commands — the sweep's list is in PR #56's Follow-ups under #64. `GET
+/github/auth/status` has no workspace so its `gh` sync is refused by the laptop until the
+app passes one. Output capture is unbounded; `curl`/`wget` can exfiltrate;
+`docker run` mounts are unchecked — filed as follow-ups, not this PR's.
+
 #### Open / paused
-- **#25 on-laptop enforcement — draft PR #56, unfinished.** Seven commits pass (670/0 on
-  their base `cae4fb9`) plus one labelled WIP commit that is untested. Needs: merge `main` +
-  #55 (conflicts in the agent file, `external_agents.py`, `agent_registry.py`,
-  `protocol.py`, `test_protocol_handshake.py`), reconcile **protocol 4** (this branch) with
-  3 (#55), the full suite on the merged tree, the two-axis review.
+- **Awaiting the owner's review: PR #56** (#25 + #57) — ready for review, NOT
+  merged (check its CI status before relying on it). It is a protocol break on
+  purpose: once deployed, every older agent is refused at
+  `register` and told to update. Deploy the Backend first, then replace
+  `agent-installer/jarvis_agent.py` on each laptop and restart the agent. An `http://`
+  server URL to any non-loopback host is refused (#55) — `JARVIS_SERVER` must be `https://`.
+  **Rollout of the review round:** with `--allow <dir>` alone the model runs NO code — a
+  laptop that relied on `python`/`npm test` over the agent channel needs `--grant run_code`
+  (the policy flags may be given more than once); a program is matched by bare name, so a
+  sender that named it by path is refused now; `~/.jarvis` is unreachable and the audit
+  trail is masked. `hmac_strict` defaults ON; with it OFF the Backend still accepts an
+  unsigned frame from the laptop, and such a frame carries no `seq` and skips the sequence
+  check (the laptop has no lenient mode). `--allow` requires an existing folder.
+  **Micro-round:** the agent writes nothing inside `.git` (`protected_path`, and
+  `.git/config` is not read), `git config` only reads, and `git init --template`,
+  `find -exec`, `curl -K`, `code --install-extension` and their kin are refused
+  (`rejected_command`); on Windows `code` and `npm` resolve to their `.cmd` shims
+  at last (the bare POSIX shim was resolved first and could not run).
 - Not started: #26 cancel, #27 pairing, #28 session-authz, #29 installer, #30 runs,
   #31 worktree, #32 app-session, #33 web-session, #34 approval, #35 resume, #36 claude-path,
   #37 repair, #38 release-ci, #39 deploy-verify, #40 release, #41 rename.

@@ -38,23 +38,7 @@ from tests.wire import SigningPeer
 #: 6 hex chars, as `secrets.token_hex(3).upper()` mints them. A Device id.
 DEVICE = "E69B43"
 
-
-@pytest.fixture
-def jarvis_logs(caplog):
-    """jarvis loggers own a handler and never propagate, so caplog sees nothing
-    unless propagation is switched on for them for the duration of a test —
-    on the `jarvis` parent too, which setup_logging() also detaches."""
-    loggers = [
-        logger
-        for name, logger in logging.Logger.manager.loggerDict.items()
-        if name.startswith("jarvis") and isinstance(logger, logging.Logger)
-    ]
-    saved = [(logger, logger.propagate) for logger in loggers]
-    for logger, _propagate in saved:
-        logger.propagate = True
-    yield caplog
-    for logger, propagate in saved:
-        logger.propagate = propagate
+# `jarvis_logs` lives in conftest.py, shared with the signed-frames suite.
 
 
 @pytest.fixture
@@ -473,10 +457,10 @@ class TestPairingLogLines:
 
 
 def _register(ws, token=None):
-    """Send a protocol-3 register message and return the server's reply."""
+    """Send a protocol-4 register message and return the server's reply."""
     message = {
         "type": "register", "hostname": "LAPTOP-1", "platform": "Windows",
-        "protocol_version": 3, "agent_version": "test", "capabilities": ["ping"],
+        "protocol_version": 4, "agent_version": "test", "capabilities": ["ping"],
     }
     if token:
         message["device_token"] = token
@@ -503,7 +487,7 @@ class TestAgentWebSocketLogLines:
         with client.websocket_connect("/api/v1/ws/agents/E69B43") as ws:
             ws.send_text(json.dumps({
                 "type": "register", "hostname": "IMPOSTOR", "platform": "Windows",
-                "protocol_version": 3, "agent_version": "test", "capabilities": ["ping"],
+                "protocol_version": 4, "agent_version": "test", "capabilities": ["ping"],
             }))
             assert json.loads(ws.receive_text())["type"] == "registration_denied"
 

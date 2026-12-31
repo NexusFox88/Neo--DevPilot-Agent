@@ -60,6 +60,52 @@ and registers a logon task that keeps it running. The laptop's
 renamed). It connects to the hosted backend by default. To point it
 at a different server, pass the URL: `install.bat http://<host>:8000`.
 
+The agent works only inside folders its user has approved, and only for
+actions they have granted. Nothing is approved after install, so the
+phone's first file request is refused with the exact command to run; until
+then the laptop answers only `ping` and telemetry, which touch no file and
+run no command. On the laptop, with the agent's own Python:
+
+```bat
+:: Approve a folder: the phone's Files and IDE work inside it.
+"%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --allow "C:\path\to\project"
+
+:: Let the model run code there. `--allow <dir>` alone lets the model run
+:: NO code. `--grant run_code` lets it run code as your user — approved
+:: roots confine file operations, not code; the revision-bound approval
+:: flow (#34) is the intended gate.
+"%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --grant run_code
+
+:: Allow the phone's manual terminal. The app's Terminal, its Git screen and
+:: "Open in VS Code / Cursor" all send shell commands as typed, and each
+:: needs this grant; until it is given they are refused with this command.
+"%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --grant manual_terminal
+
+:: A coding session from the phone, in one line: the project, code, the
+:: terminal and the Claude Code CLI. Every flag may be given more than once.
+"%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --allow "C:\path\to\project" --grant run_code --grant manual_terminal --grant claude_code
+```
+
+`--allow` takes an existing folder and fails (exit 1) on one that is missing
+or is a file; `--list-roots` shows what is approved; `--disallow <dir>` and
+`--revoke <name>` take it back. The Claude Code and GitHub CLIs each need their own grant:
+`--grant claude_code`, `--grant github_cli`. Inside an approved root, one
+place stays closed to the agent whatever the roots say: git's own directory
+(`.git`), where `git` — allow-listed — finds the hooks and settings it runs.
+A write there is refused with `protected_path`, and so is a command that
+names it (`curl -o .git/hooks/x`). Nor is a file of the model's taken as a
+program's own settings: `git config` only reads, and `git init
+--template=<dir>`, `find -exec`, `curl -K` and `code --install-extension`
+are refused. Every command the laptop runs,
+and every refusal — of a command or of a file operation — is written to
+`%USERPROFILE%\.jarvis\audit.log`: commands with their origin (`agent` or
+`human`), and any credential in them masked.
+
+**Upgrading from an agent before `run_code`:** `python`, `node`, `npm`,
+`pip`, `docker`, the test runners and the rest of that family used to run on
+an approved root alone. They are refused with `grant_required` until the
+laptop user runs `--grant run_code`.
+
 ### 2. Run the Phone App
 
 Node 24 (see [Toolchain](#toolchain); with nvm: `nvm use`).
@@ -119,4 +165,7 @@ The default backend URL is defined once per platform, and
 
 `python -m pytest tests/ -q` runs the suite CI runs. The live smoke
 test is separate, because it boots a real server:
-`python scripts/smoke_phase0.py`.
+`python scripts/smoke_phase0.py`. The suite never touches your real
+`~/.jarvis`; the smoke script is a standalone program and does not get
+that protection, so point `HOME` and `USERPROFILE` at a scratch directory
+before running it.

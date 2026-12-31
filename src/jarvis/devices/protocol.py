@@ -19,12 +19,27 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
+from jarvis.core.constants import (
+    MAX_COMMAND_TIMEOUT,
+    MAX_STDIN_CHARS,
+    MIN_COMMAND_TIMEOUT,
+)
+
 #: Protocol this Backend speaks. `register` negotiates the version; only the
 #: versions in SUPPORTED_PROTOCOL_VERSIONS are accepted, and the denial is
 #: sent before any side effect (enrollment, socket registration) so an old
 #: agent is never locked out by a handshake that failed.
-PROTOCOL_VERSION = 3
-SUPPORTED_PROTOCOL_VERSIONS: tuple[int, ...] = (3,)
+#:
+#: 4 — every command names its origin (#25) and every frame is signed AND
+#:     sequenced, with no exception (#57): the agent channel carries an
+#:     allow-listed `argv` (plus optional `cwd` / `stdin`), the manual
+#:     terminal carries the user's `command` string, and a signed frame
+#:     without a `seq` is refused on both sides (`bad_sequence`). A protocol-3
+#:     agent would run an argv frame as an empty shell line and report
+#:     success, and it may send frames with no sequence, so it is refused at
+#:     register and told to update.
+PROTOCOL_VERSION = 4
+SUPPORTED_PROTOCOL_VERSIONS: tuple[int, ...] = (4,)
 
 #: Where an agent refused for `unsupported_protocol` should get a newer build.
 #: The repo's releases page until the installer pipeline serves one.
@@ -43,6 +58,14 @@ MAX_CAPABILITIES = 64
 _CAPABILITY_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 #: A `cwd` is a path the laptop will have to resolve; bound it like the rest.
 _CWD_MAX_CHARS = 4096
+# Bounds on a command's `stdin` (free text for an allow-listed program) live
+# with the other command bounds, in `jarvis.core.constants`.
+
+#: Which channel a command travels on. The Laptop Agent enforces a different
+#: policy per channel, and refuses a command that does not say.
+ORIGIN_AGENT = "agent"   # an agent path: allow-listed argv, no shell, approved cwd
+ORIGIN_HUMAN = "human"   # the phone's manual terminal: the user's own shell line
+ORIGINS: frozenset[str] = frozenset({ORIGIN_AGENT, ORIGIN_HUMAN})
 
 #: Machine-readable `reason` values on a `registration_denied` frame.
 UNSUPPORTED_PROTOCOL = "unsupported_protocol"
@@ -67,6 +90,12 @@ REQUEST_TYPES: frozenset[str] = frozenset({
     "file_search",
     "telemetry_request",
 })
+
+#: The request types that run a command on the laptop. They are never sent
+#: through `AgentRegistry.send_agent_request`: a command frame is built by
+#: `_command_frame`, the one place the command policy runs, so no argv can
+#: reach a laptop unassessed.
+COMMAND_TYPES: frozenset[str] = frozenset({"execute", "execute_stream"})
 
 #: The Backend cannot tell whether such an agent is alive without this one,
 #: so every agent must declare it to register.
@@ -107,6 +136,35 @@ SEND_FAILED = "send_failed"                  # the socket would not take the fra
 UNSUPPORTED_CAPABILITY = "unsupported_capability"  # message type not declared
 INVALID_REQUEST = "invalid_request"
 INVALID_CWD = "invalid_cwd"
+REJECTED_COMMAND = "rejected_command"        # the command policy said no
+#: Raised by the Laptop Agent and forwarded to the phone unchanged: the path
+#: or cwd is outside every approved root, or the laptop user has not granted
+#: the action (`jarvis_agent.py --allow` / `--grant`).
+WORKSPACE_NOT_APPROVED = "workspace_not_approved"
+GRANT_REQUIRED = "grant_required"
+#: Inside an approved root, and still refused: git's own directory (`.git`),
+#: where what the agent writes, git runs. Only the laptop can see it.
+PROTECTED_PATH = "protected_path"
+#: The refusals the Laptop Agent answers before it runs anything. Each comes
+#: with an `error` written for the laptop user — the exact command to run, on
+#: that laptop — so a sender relays it as it came instead of rewording it.
+LAPTOP_REFUSALS: frozenset[str] = frozenset({
+    WORKSPACE_NOT_APPROVED, GRANT_REQUIRED, REJECTED_COMMAND, INVALID_CWD, PROTECTED_PATH,
+})
+
+
+def laptop_refusal(result: object) -> str | None:
+    """What the laptop said when it refused to run a command, else None.
+
+    Only the laptop knows its own paths and grants, so its refusal — the
+    exact command, for that laptop — is the message a sender relays, as it
+    came. Every sender asks here; none tests the set on its own.
+    """
+    if not isinstance(result, dict) or result.get("error_type") not in LAPTOP_REFUSALS:
+        return None
+    return result.get("error") or "The laptop refused this command."
+
+
 #: The connection a waiter was talking to is gone: superseded by a newer
 #: registration of the same device, or disconnected.
 AGENT_REPLACED = "agent_replaced"
@@ -128,6 +186,16 @@ def stream_end(error_type: str, error: str) -> dict:
     """The last item of a stream that ends in a typed error: no process
     output was produced."""
     return {"type": "end", **failure(error_type, error), "exit_code": -1, "stderr": ""}
+
+
+def clamp_timeout(value: object, default: int) -> int:
+    """The timeout a command actually gets: an integer within
+    [MIN_COMMAND_TIMEOUT, MAX_COMMAND_TIMEOUT]. What a request gets wrong —
+    missing, not a number, out of range — becomes the default or the nearest
+    bound, never a hang. The Laptop Agent clamps the same way before it runs."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        value = default
+    return int(max(MIN_COMMAND_TIMEOUT, min(MAX_COMMAND_TIMEOUT, value)))
 
 
 def cwd_error(cwd: object) -> dict | None:
@@ -154,6 +222,18 @@ def cwd_error(cwd: object) -> dict | None:
             INVALID_CWD,
             "cwd must be an absolute path (or start with ~, which the laptop expands): "
             "a relative one resolves against wherever the agent was started",
+        )
+    return None
+
+
+def stdin_error(stdin: object) -> dict | None:
+    """The typed error for `stdin` the Backend must not put on the wire, or
+    None when it may be sent (including `None` itself: nothing to feed)."""
+    if stdin is None:
+        return None
+    if not isinstance(stdin, str) or "\x00" in stdin or len(stdin) > MAX_STDIN_CHARS:
+        return failure(
+            INVALID_REQUEST, f"stdin must be text of at most {MAX_STDIN_CHARS} characters, without NUL",
         )
     return None
 
@@ -369,13 +449,24 @@ __all__ = [
     "UNSUPPORTED_CAPABILITY",
     "INVALID_REQUEST",
     "INVALID_CWD",
+    "REJECTED_COMMAND",
+    "WORKSPACE_NOT_APPROVED",
+    "GRANT_REQUIRED",
+    "PROTECTED_PATH",
+    "LAPTOP_REFUSALS",
     "AGENT_REPLACED",
     "AGENT_DISCONNECTED",
+    "ORIGIN_AGENT",
+    "ORIGIN_HUMAN",
+    "ORIGINS",
     "CLOCK_SKEW",
     "TYPED_ERROR",
     "failure",
     "stream_end",
     "cwd_error",
+    "stdin_error",
+    "clamp_timeout",
+    "laptop_refusal",
     "RegistrationAccepted",
     "RegistrationDenied",
     "RegistrationOutcome",

@@ -175,7 +175,10 @@ class TestAskStream:
 
 class LaptopFake:
     """Answers the registry the way the Laptop Agent does, from a script: what
-    `claude --version` prints, and what the streamed run emits line by line."""
+    `claude --version` prints, and what the streamed run emits line by line.
+
+    Agent channel (#25): every frame carries an `argv`, and the run's prompt
+    reaches the program on stdin."""
 
     def __init__(self, registry, stream_lines):
         self.registry = registry
@@ -186,12 +189,9 @@ class LaptopFake:
         message = json.loads(data)
         kind, reply = message["type"], {"request_id": message["request_id"]}
         if kind == "execute":
-            self.commands.append(message["command"])
-            stdout = "2.1.0 (Claude Code)" if message["command"].startswith("claude --version") else "Windows"
+            self.commands.append(message["argv"])
+            stdout = "2.1.0 (Claude Code)" if message["argv"] == ["claude", "--version"] else "Windows"
             reply.update({"type": "result", "success": True, "stdout": stdout, "stderr": "", "exit_code": 0})
-            self.registry.handle_agent_response(DEVICE, reply)
-        elif kind == "file_write":
-            reply.update({"success": True, "path": message["path"]})
             self.registry.handle_agent_response(DEVICE, reply)
         elif kind == "execute_stream":
             for line in self.stream_lines:
@@ -243,7 +243,8 @@ class TestClaudeCodeRelay:
             with client.stream(
                 "POST",
                 "/project/ai/claude-code-stream",
-                json={"message": "show the service key", "pairing_code": DEVICE},
+                # The run happens inside a workspace; its path is data like any other.
+                json={"message": "show the service key", "pairing_code": DEVICE, "workspace_root": "C:\\proj"},
             ) as response:
                 assert response.status_code == 200
                 body = "".join(response.iter_text())

@@ -31,12 +31,16 @@ from tests.wire import SigningPeer, next_frame, signed
 # (see tests/redaction_fixtures.py).
 SECRET = "a-per-" + "session-secret-0f0f0f0f"
 
+
 # ─────────────────────────────────────────────────────────────────────────────
 # hmac_auth: sign, verify, sequence
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _signed(payload: dict, seq=None, *, secret: str = SECRET, timestamp: int | None = None) -> dict:
+def _signed(payload: dict, seq: int, *, secret: str = SECRET, timestamp: int | None = None) -> dict:
+    """A frame exactly as the Backend's own signer builds it — `seq` is
+    required here as it is there. A frame without one is `tests.wire.signed`
+    with `seq=None`."""
     return hmac_auth.sign_message(payload, secret, seq=seq, timestamp=timestamp)
 
 
@@ -58,14 +62,14 @@ class TestSignAndVerify:
 
     def test_verify_message_round_trips_and_names_why_a_frame_failed(self):
         """The plain helper: genuine and fresh, or a reason."""
-        frame = _signed({"type": "ping"})
+        frame = _signed({"type": "ping"}, seq=1)
         assert hmac_auth.verify_message(frame, SECRET) == (True, None)
 
         tampered = {**frame, "type": "execute"}
         valid, reason = hmac_auth.verify_message(tampered, SECRET)
         assert valid is False and reason == "signature_mismatch"
 
-        old = _signed({"type": "ping"}, timestamp=int(time.time()) - 5 * 60)
+        old = _signed({"type": "ping"}, seq=1, timestamp=int(time.time()) - 5 * 60)
         assert hmac_auth.verify_message(old, SECRET) == (False, "timestamp_expired")
 
         unsigned = {"type": "ping"}
@@ -181,24 +185,70 @@ class TestSequenceIsMonotonic:
 
     @pytest.mark.parametrize("seq", ["2", 2.0, True, None], ids=["str", "float", "bool", "null"])
     def test_a_sequence_that_is_not_an_integer_is_refused(self, seq):
-        # Built into the payload, so the key is on the wire with each bad type
-        # (`seq=None` as an argument would mean "no sequence", an older agent).
-        frame = hmac_auth.sign_message({"type": "pong", "seq": seq}, SECRET)
+        # Genuinely signed — a peer that holds the secret and numbers its frame
+        # wrongly — so the refusal names the sequence, not the signature.
+        # (`None` puts a null on the wire; no key at all is the case below.)
+        frame = signed(SECRET, seq, "pong")
 
         verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=1)
 
         assert isinstance(verdict, hmac_auth.FrameRejected)
         assert verdict.reason == hmac_auth.BAD_SEQUENCE
 
-    def test_a_signed_frame_with_no_sequence_is_accepted_for_an_older_agent(self):
-        """The agent shipped with #21 signs but does not sequence. Protocol
-        stays 3, so its frames are authenticated by signature and timestamp
-        alone — `seq` is None to say they were not sequenced."""
-        frame = _signed({"type": "pong"})
+
+class TestASequenceIsRequired:
+    """Protocol 4 (#57): every signed frame is sequenced, with no transition
+    and no setting. The acceptance #55 kept for an agent that predates
+    sequencing is gone — nothing that speaks protocol 4 sends such a frame."""
+
+    def test_a_signed_frame_with_no_sequence_is_refused_as_a_bad_sequence(self):
+        """Genuine — signed with this session's secret — and still refused: it
+        is what a peer that predates sequencing sends. Named a sequence fault,
+        never a signature fault."""
+        frame = signed(SECRET, None, "pong")
 
         verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=41)
 
-        assert verdict == hmac_auth.FrameAccepted(frame, None)
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SEQUENCE
+        assert "no seq" in verdict.detail
+        assert verdict.message is frame
+
+    def test_the_backend_cannot_sign_a_frame_without_a_sequence(self):
+        """The one way a frame leaves this Backend refuses to number it with
+        anything but an integer: no caller can build the frame the gate
+        refuses, not by accident and not by omission."""
+        with pytest.raises(TypeError):
+            hmac_auth.sign_message({"type": "pong"}, SECRET)  # no seq at all
+        for seq in (None, "2", 2.0, True):
+            with pytest.raises(TypeError):
+                hmac_auth.sign_message({"type": "pong"}, SECRET, seq=seq)
+
+    def test_the_sequence_given_by_the_caller_is_the_one_that_is_signed(self):
+        """The registry's counter is the authority: a payload that arrives
+        carrying a `seq` of its own leaves numbered by the counter."""
+        frame = hmac_auth.sign_message({"type": "pong", "seq": 99}, SECRET, seq=1)
+
+        assert frame["seq"] == 1
+        assert isinstance(hmac_auth.verify_frame(frame, SECRET, last_seq=0), hmac_auth.FrameAccepted)
+
+    def test_lenient_mode_still_refuses_a_signed_frame_with_no_sequence(self):
+        """`hmac_strict` off waives the signature, never the sequence rule: a
+        frame that IS signed and carries no `seq` is refused all the same."""
+        verdict = hmac_auth.verify_frame(
+            signed(SECRET, None, "pong"), SECRET, last_seq=0, require_signature=False
+        )
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SEQUENCE
+
+    def test_a_correctly_sequenced_stream_passes(self):
+        """The other half of the rule: what protocol 4 sends is accepted, each
+        frame judged against the one before it."""
+        for seq in (1, 2, 3):
+            frame = signed(SECRET, seq, "pong")
+
+            assert hmac_auth.verify_frame(frame, SECRET, last_seq=seq - 1) == hmac_auth.FrameAccepted(frame, seq)
 
 
 class TestClockSkewIsTyped:
@@ -295,7 +345,7 @@ async def _registered(device_id="SIGN001", capabilities=("ping", "execute", "fil
     ws = FakeSocket(**ws_args)
     agent = await reg.register_agent(
         device_id=device_id, hostname="H", platform="Windows", websocket=ws,
-        protocol_version=3, agent_version="test", capabilities=capabilities,
+        protocol_version=4, agent_version="test", capabilities=capabilities,
     )
     return reg, agent, ws
 
@@ -313,9 +363,12 @@ class TestEveryFrameIsSignedAndSequenced:
         reg, agent, ws = await _registered()
 
         assert await reg.ping_agent("SIGN001")
-        await reg.send_agent_request(
-            "SIGN001", {"type": "execute", "command": "echo hi"}, wait_timeout=0.01
-        )
+        # The command channel — the only way an `execute` is sent. Nothing
+        # answers it here; it is cancelled once its frame is on the wire.
+        pending = asyncio.ensure_future(reg.send_command_to_agent("SIGN001", "echo hi", timeout=5))
+        while len(ws.frames) < 2:
+            await asyncio.sleep(0)
+        pending.cancel()
         await reg.send_agent_request("SIGN001", {"type": "file_read", "path": "x"}, wait_timeout=0.01)
 
         types_and_seqs = [(f["type"], f["seq"]) for f in ws.wire()]
@@ -350,7 +403,7 @@ class TestEveryFrameIsSignedAndSequenced:
         new_ws = FakeSocket()
         second = await reg.register_agent(
             device_id="SIGN002", hostname="H", platform="Windows", websocket=new_ws,
-            protocol_version=3, agent_version="test", capabilities=("ping",),
+            protocol_version=4, agent_version="test", capabilities=("ping",),
         )
 
         await reg.ping_agent("SIGN002")
@@ -415,30 +468,91 @@ class TestTheSendPathIsGated:
         assert json.loads(agent.websocket.frames[0])["seq"] == 2
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# One writer per socket
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: Every method a WebSocket (or a raw socket) writes with.
+SEND_METHODS = frozenset({"send", "send_text", "send_bytes", "send_binary", "send_json", "send_str"})
+
+#: The only socket writes in the Backend, by module (from src/jarvis) and
+#: method. `AgentRegistry.send_frame` sends every frame to a laptop; the two
+#: handshake frames in agent_ws.py are necessarily unsigned — they are what
+#: carries the secret, and they are protected by the Admin key, the device
+#: token and TLS instead; pairing.py writes to the PHONE's socket.
+ALLOWED_SOCKET_WRITES = {
+    "devices/agent_registry.py": {"send_text": 1},
+    "api/v1/agent_ws.py": {"send_text": 2},
+    "api/v1/pairing.py": {"send_json": 6},
+}
+
+
+def socket_writes(tree: ast.AST) -> dict[str, int]:
+    """Every call to a socket's send method in `tree`, counted by method —
+    whatever the receiver is called, and whatever the argument looks like.
+    (`send_text(json.dumps(…))` was all an earlier guard looked for; `.send(…)`
+    and `.send_bytes(…)` went past it.)"""
+    counts: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in SEND_METHODS:
+            counts[node.func.attr] = counts.get(node.func.attr, 0) + 1
+    return counts
+
+
+def stray_socket_writes(modules: dict[str, ast.AST]) -> dict[str, dict[str, int]]:
+    """`modules` (path from src/jarvis → tree) reduced to the writes the
+    allow-list above does not name: by module, method and count."""
+    strays = {}
+    for path, tree in modules.items():
+        counts = socket_writes(tree)
+        allowed = ALLOWED_SOCKET_WRITES.get(path, {})
+        extra = {method: count for method, count in counts.items() if count != allowed.get(method)}
+        if extra:
+            strays[path] = extra
+    return strays
+
+
 class TestOnlyTheRegistryWritesToAnAgentSocket:
     def test_no_other_module_can_put_a_frame_on_an_agent_socket(self):
-        """`AgentRegistry.send_frame` is the only writer. The two exceptions
-        are the handshake frames in agent_ws.py — `registered` and
-        `registration_denied` are necessarily unsigned: they are what carries
-        the secret, and they are protected by the Admin key, the device token
-        and TLS instead."""
+        """`AgentRegistry.send_frame` is the only writer to a laptop."""
         src = REPO_ROOT / "src" / "jarvis"
-        writers: dict[str, int] = {}
-        for path in tracked_files("src/jarvis", suffixes={".py"}):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            hits = [
-                node for node in ast.walk(tree)
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute) and node.func.attr == "send_text"
-                and node.args and isinstance(node.args[0], ast.Call)
-                and isinstance(node.args[0].func, ast.Attribute) and node.args[0].func.attr == "dumps"
-            ]
-            if hits:
-                writers[path.relative_to(src).as_posix()] = len(hits)
+        modules = {
+            path.relative_to(src).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
+            for path in tracked_files("src/jarvis", suffixes={".py"})
+        }
 
-        assert writers == {
-            "devices/agent_registry.py": 1,
-            "api/v1/agent_ws.py": 2,
+        assert stray_socket_writes(modules) == {}
+
+    def test_the_guard_sees_every_send_method(self):
+        """Q. A fixture module with a forbidden call in every shape a socket
+        can be written in — all caught; what is no socket write is not."""
+        fixture = (
+            "async def smuggle(ws, frame, raw, queue):\n"
+            "    await ws.send(json.dumps(frame))\n"
+            "    await ws.send_bytes(raw)\n"
+            "    await ws.send_json(frame)\n"
+            "    await ws.send_text('not even json')\n"
+            "    await ws.send_binary(raw)\n"
+            "    await ws.send_str('x')\n"
+            "    laptop.websocket.send_text(frame)\n"     # no await, no json: still a write
+            "    queue.put_nowait(frame)\n"
+            "    await send_frame(ws, frame)\n"
+        )
+
+        everything = {
+            "send": 1, "send_bytes": 1, "send_json": 1, "send_text": 2, "send_binary": 1, "send_str": 1,
+        }
+        assert socket_writes(ast.parse(fixture)) == everything
+        # Where it matters: the same module planted anywhere in the Backend is
+        # caught, method by method ...
+        assert stray_socket_writes({"api/v1/mobile/git.py": ast.parse(fixture)}) == {"api/v1/mobile/git.py": everything}
+        # ... and under an allowed name, only what the allowance names passes.
+        assert stray_socket_writes({"api/v1/agent_ws.py": ast.parse(fixture)}) == {
+            "api/v1/agent_ws.py": {method: count for method, count in everything.items() if method != "send_text"},
+        }
+        assert stray_socket_writes({"api/v1/agent_ws.py": ast.parse("await ws.send_text('a')\nawait ws.send_text('b')")}) == {}
+        assert stray_socket_writes({"api/v1/agent_ws.py": ast.parse("await ws.send_text('a')")}) == {
+            "api/v1/agent_ws.py": {"send_text": 1},
         }
 
 
@@ -552,16 +666,33 @@ class TestInboundGate:
         assert verdict.reason == hmac_auth.UNREADABLE
         assert agent.rejected_frames == {"unreadable": 1}
 
-    async def test_an_agent_that_predates_sequencing_is_still_heard(self):
-        """Protocol stays 3: the agent shipped with #21 signs but does not
-        sequence, and it must keep working until it is updated."""
+    async def test_a_signed_frame_with_no_sequence_is_dropped_and_counted(self, jarvis_logs):
+        """Dropped like a replay, counted under `bad_sequence`, and logged by
+        its type and the reason — never its payload. The counter does not
+        move, so the next real frame is judged exactly as it would have been."""
         reg, agent, _ = await _registered()
+        jarvis_logs.clear()
+        frame = signed(agent.hmac_secret, None, "execute", command="echo the-payload", request_id="r")
 
-        verdict = await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, None, "pong")))
+        verdict = await reg.verify_inbound(agent, json.dumps(frame))
 
-        assert isinstance(verdict, hmac_auth.FrameAccepted) and verdict.seq is None
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SEQUENCE
+        assert agent.rejected_frames == {"bad_sequence": 1}
         assert agent.inbound_seq == 0
-        assert agent.rejected_frames == {}
+        out = jarvis_logs.text
+        assert "bad_sequence" in out and "execute" in out and "no seq" in out
+        assert "the-payload" not in out
+
+    async def test_a_seq_less_frame_does_not_push_the_counter(self, jarvis_logs):
+        """What follows a refused seq-less frame is judged on its own number."""
+        reg, agent, _ = await _registered()
+        await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, None, "pong")))
+
+        real = await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, 1, "pong")))
+
+        assert isinstance(real, hmac_auth.FrameAccepted) and real.seq == 1
+        assert agent.rejected_frames == {"bad_sequence": 1}
 
 
 class TestLenientModeIsOptIn:
@@ -680,7 +811,7 @@ class TestClockSkewIsATypedError:
 
 def _register(capabilities=("ping", "execute")) -> dict:
     return {"type": "register", "hostname": "TEST-LAPTOP", "platform": "Windows",
-            "protocol_version": 3, "agent_version": "test", "capabilities": list(capabilities)}
+            "protocol_version": 4, "agent_version": "test", "capabilities": list(capabilities)}
 
 
 @contextmanager
@@ -764,8 +895,8 @@ ADMIN_KEY = "sk-live-" + "admin-key-9f9f9f"
 def _registered_frame(**extra) -> dict:
     return {
         "type": "registered", "device_id": "ABCDEF", "message": "ok",
-        "protocol_version": 3, "session_token": "sess-token", "hmac_secret": AGENT_SECRET,
-        "capabilities": ["ping", "execute"], **extra,
+        "protocol_version": 4, "session_token": "sess-token", "hmac_secret": AGENT_SECRET,
+        "capabilities": ["ping", "execute", "execute_stream"], **extra,
     }
 
 
@@ -998,11 +1129,16 @@ async def _connected(tmp_path, monkeypatch, registered=None, setup=None) -> tupl
     """A real agent through its real `connect()`, registered against a fake
     server. Returns (module, agent, server). The agent's frames are in
     `agent.ws.sent`; the test feeds it with `server.text(...)`. `setup(mod)`
-    runs before the agent exists — for the module's tuning constants."""
+    runs before the agent exists — for the module's tuning constants.
+
+    The manual terminal is granted, the way a laptop user grants it: the
+    shell lines these tests type are the manual terminal's shape (#25), and
+    nothing runs on it until `--grant manual_terminal`."""
     mod, agent, _ = _agent(tmp_path, monkeypatch, setup=setup)
     if registered is not None:
         monkeypatch.setattr(mod.websockets, "connect", lambda url, **kw: _opening([json.dumps(registered)]))
     assert await agent.connect() is True
+    assert mod.main(["--grant", "manual_terminal"]) == 0
     agent.ws.sent.clear()  # the handshake is over; what follows is the session
     return mod, agent, FakeServer()
 
@@ -1040,7 +1176,7 @@ class TestTheAgentSignsWhatItSends:
 
         await agent.handle_message(server.text("ping", request_id="p1"))
         await agent.handle_message(server.text("ping", request_id="p2"))
-        await agent.handle_message(server.text("execute", command="echo hi", request_id="r1"))
+        await agent.handle_message(server.text("execute", origin="human", command="echo hi", request_id="r1"))
 
         pong, pong2, result = agent.ws.sent
         assert (pong["type"], pong2["type"], result["type"]) == ("pong", "pong", "result")
@@ -1081,7 +1217,7 @@ class TestTheAgentsGate:
     async def test_a_tampered_command_is_refused_and_never_runs(self, tmp_path, monkeypatch, capsys, field):
         mod, agent, server = await _connected(tmp_path, monkeypatch)
         marker = tmp_path / "ran.txt"
-        frame = server.frame("execute", command=_append_line(marker, mod), request_id="r")
+        frame = server.frame("execute", origin="human", command=_append_line(marker, mod), request_id="r")
         frame[field] = "echo tampered" if field == "command" else "r-tampered"
 
         await agent.handle_message(json.dumps(frame))
@@ -1113,6 +1249,60 @@ class TestTheAgentsGate:
         # passes — the counter never moved to 5000.
         assert [f["type"] for f in agent.ws.sent] == ["error", "pong"]
 
+    async def test_a_signed_frame_with_no_sequence_is_refused_and_never_runs(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Protocol 4 has no seq-less transition on the laptop either (#57):
+        the Backend always numbers its frames. This one is genuine — signed
+        with this session's secret — and still refused, unconditionally: the
+        gate consults the frame, the secret and the counter, nothing else.
+        Nothing runs; the reason is logged by type and never by payload; it is
+        counted; and nothing is sent back, exactly as for a replay."""
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+        marker = tmp_path / "ran.txt"
+        seq_less = json.dumps(signed(
+            AGENT_SECRET, None, "execute", origin="human",
+            command=_append_line(marker, mod), request_id="r",
+        ))
+
+        await agent.handle_message(seq_less)
+
+        assert _lines(marker) == 0
+        assert agent.ws.sent == []
+        assert agent._rejected == {"bad_sequence": 1}
+        out = capsys.readouterr().out
+        assert "no sequence" in out and "(execute)" in out
+        assert str(marker) not in out
+
+    async def test_the_next_numbered_frame_still_passes_after_a_seq_less_one(self, tmp_path, monkeypatch):
+        """A refused seq-less frame leaves the counter where it was, so the
+        Backend's real next frame — seq 1 — is accepted as usual."""
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+
+        await agent.handle_message(json.dumps(signed(AGENT_SECRET, None, "ping", request_id="p")))
+        await agent.handle_message(server.text("ping", request_id="p"))
+
+        assert [f["type"] for f in agent.ws.sent] == ["pong"]
+        assert agent._inbound_seq == 1
+
+    @pytest.mark.parametrize(
+        "seq", [None, "1", 1.0, True, 0, -1, 1],
+        ids=["absent", "str", "float", "bool", "zero", "negative", "replayed"],
+    )
+    def test_the_agents_verifier_refuses_every_sequence_but_the_next_one(self, tmp_path, monkeypatch, seq):
+        """The gate as a pure function, over everything a peer can put in
+        `seq`: nothing but an integer that advances past the last one is
+        accepted. (`1` is judged against a last seq of 1 — a replay of itself.)"""
+        mod = load_agent_module(tmp_path, monkeypatch)
+        last = 1 if seq == 1 else 0
+
+        assert mod._verify_inbound(signed(AGENT_SECRET, seq, "ping"), AGENT_SECRET, last) == (
+            None, ("bad_sequence", None),
+        )
+        assert mod._verify_inbound(signed(AGENT_SECRET, last + 1, "ping"), AGENT_SECRET, last) == (
+            last + 1, None,
+        )
+
     async def test_a_clock_skewed_command_is_refused_with_a_typed_reply(self, tmp_path, monkeypatch, capsys):
         """The server's clock and this laptop's differ by ten minutes: the
         frame cannot be verified, so it does not run. The server gets the
@@ -1120,7 +1310,7 @@ class TestTheAgentsGate:
         mod, agent, server = await _connected(tmp_path, monkeypatch)
         marker = tmp_path / "ran.txt"
         skewed = json.dumps(server.peer.frame(
-            "execute", request_id="r", command=_append_line(marker, mod),
+            "execute", origin="human", request_id="r", command=_append_line(marker, mod),
             timestamp=int(time.time()) - 600,
         ))
 
@@ -1182,8 +1372,8 @@ class TestARequestIdRunsOnce:
         marker = tmp_path / "ran.txt"
         command = _append_line(marker, mod)
 
-        await agent.handle_message(server.text("execute", command=command, request_id="same"))
-        await agent.handle_message(server.text("execute", command=command, request_id="same"))
+        await agent.handle_message(server.text("execute", origin="human", command=command, request_id="same"))
+        await agent.handle_message(server.text("execute", origin="human", command=command, request_id="same"))
 
         first, again = agent.ws.sent
         assert _lines(marker) == 1
@@ -1199,9 +1389,9 @@ class TestARequestIdRunsOnce:
             if mod.platform.system() == "Windows" else f'sleep 1; {_append_line(marker, mod)}'
         )
 
-        first = asyncio.ensure_future(agent.handle_message(server.text("execute", command=sleep_then_append, request_id="r")))
+        first = asyncio.ensure_future(agent.handle_message(server.text("execute", origin="human", command=sleep_then_append, request_id="r")))
         await asyncio.sleep(0.2)
-        await agent.handle_message(server.text("execute", command=sleep_then_append, request_id="r"))
+        await agent.handle_message(server.text("execute", origin="human", command=sleep_then_append, request_id="r"))
         await asyncio.wait_for(first, timeout=20)
 
         assert _lines(marker) == 1
@@ -1211,8 +1401,8 @@ class TestARequestIdRunsOnce:
         mod, agent, server = await _connected(tmp_path, monkeypatch)
         marker = tmp_path / "ran.txt"
 
-        await agent.handle_message(server.text("execute_stream", command=_append_line(marker, mod), request_id="s"))
-        await agent.handle_message(server.text("execute_stream", command=_append_line(marker, mod), request_id="s"))
+        await agent.handle_message(server.text("execute_stream", origin="human", command=_append_line(marker, mod), request_id="s"))
+        await agent.handle_message(server.text("execute_stream", origin="human", command=_append_line(marker, mod), request_id="s"))
 
         assert _lines(marker) == 1
         assert [f["type"] for f in agent.ws.sent] == ["stream_end", "stream_end"]
@@ -1223,8 +1413,8 @@ class TestARequestIdRunsOnce:
         )
         marker = tmp_path / "ran.txt"
 
-        await agent.handle_message(server.text("execute", command=_append_line(marker, mod), request_id="big"))
-        await agent.handle_message(server.text("execute", command=_append_line(marker, mod), request_id="big"))
+        await agent.handle_message(server.text("execute", origin="human", command=_append_line(marker, mod), request_id="big"))
+        await agent.handle_message(server.text("execute", origin="human", command=_append_line(marker, mod), request_id="big"))
 
         first, again = agent.ws.sent
         assert _lines(marker) == 1
@@ -1240,8 +1430,8 @@ class TestARequestIdRunsOnce:
         command = _append_line(marker, mod)
 
         for request_id in ("a", "b", "c", "d"):
-            await agent.handle_message(server.text("execute", command=command, request_id=request_id))
-        await agent.handle_message(server.text("execute", command=command, request_id="a"))  # evicted by d
+            await agent.handle_message(server.text("execute", origin="human", command=command, request_id=request_id))
+        await agent.handle_message(server.text("execute", origin="human", command=command, request_id="a"))  # evicted by d
 
         assert _lines(marker) == 5
 

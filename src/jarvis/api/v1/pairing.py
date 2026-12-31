@@ -14,8 +14,12 @@ from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Depends, WebSocket, WebSocketDisconnect
 from dataclasses import dataclass, field
 
+from jarvis.api.manual_terminal import manual_terminal_check
 from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reason
+from jarvis.core.constants import DEFAULT_COMMAND_TIMEOUT
+from jarvis.devices import protocol
 from jarvis.devices.agent_registry import get_agent_registry, normalize_agent_device_id
+from jarvis.devices.protocol import clamp_timeout
 from jarvis.security.audit import audit_log
 from jarvis.security.redact import REDACTED, register_secret, unregister_secret
 from jarvis.core.logging import get_logger
@@ -291,12 +295,24 @@ async def execute_on_device(
             detail="This phone session is not paired with that device"
         )
 
+    refused = manual_terminal_check(
+        request.command, blocked_as="pairing_execute_blocked", device=device_id,
+    )
+    if refused:
+        return refused
+
     registry = get_agent_registry()
     result = await registry.send_command_to_agent(
         device_id,
         request.command,
-        request.timeout,
+        clamp_timeout(request.timeout, DEFAULT_COMMAND_TIMEOUT),
         cwd=request.cwd,
+    )
+    audit_log(
+        "pairing_execute",
+        pairing_code=device_id,
+        detail={"command": request.command, "cwd": request.cwd, "origin": protocol.ORIGIN_HUMAN},
+        success=bool(result.get("success")),
     )
 
     return result
@@ -386,11 +402,27 @@ async def phone_websocket(websocket: WebSocket, phone_id: str):
                     })
                     continue
 
+                refused = manual_terminal_check(
+                    command, blocked_as="pairing_execute_blocked", device=device_id,
+                )
+                if refused:
+                    await websocket.send_json({
+                        "type": "command_response", "request_id": request_id, **refused,
+                    })
+                    continue
+
                 registry = get_agent_registry()
                 result = await registry.send_command_to_agent(
                     device_id,
                     command,
+                    clamp_timeout(data.get("timeout"), DEFAULT_COMMAND_TIMEOUT),
                     cwd=data.get("cwd"),
+                )
+                audit_log(
+                    "pairing_execute",
+                    pairing_code=device_id,
+                    detail={"command": command, "cwd": data.get("cwd"), "origin": protocol.ORIGIN_HUMAN},
+                    success=bool(result.get("success")),
                 )
 
                 await websocket.send_json({
