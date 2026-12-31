@@ -43,29 +43,70 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   inside an **Approved root**.
 - **Approved root** — a directory the laptop user granted the Laptop Agent permission to
   operate within. The containment boundary for every file operation and command cwd.
+  Kept, with the **Grants**, in `~/.jarvis/approved_roots.json`; edited only with
+  `jarvis_agent.py --allow <dir>` / `--disallow <dir>` / `--list-roots`. A laptop operates
+  only on paths in its own grammar, and the agent's own directory (`~/.jarvis`) is outside
+  every root, whatever the file says.
+- **Grant** — an action the laptop user allows the Laptop Agent to perform. Every message
+  type is granted until revoked (`--revoke file_write`); `manual_terminal`, `run_code`,
+  `claude_code` and `github_cli` are granted only on request (`--grant`). Refused with
+  `grant_required` and the exact command to run. `--allow <dir>` alone lets the model run
+  NO code. `--grant run_code` lets it run code as your user — approved roots confine file
+  operations, not code; the revision-bound approval flow (#34) is the intended gate.
 
 ## Talking to the laptop
 
 - **Protocol** — the WebSocket message protocol between Backend and Laptop Agent, versioned
   by `protocol_version`. Both sides must negotiate a supported version at `register`.
+  Protocol 4: every command names its **origin**, and every frame is signed **and**
+  sequenced — a signed frame without a `seq` is refused.
 - **Session secret** — the per-registration HMAC key the Backend issues in `registered`.
   After that every **frame**, in both directions, is **signed** with it and carries `seq`,
   a per-direction **sequence number**. A frame that is unsigned, tampered, replayed (its
-  `seq` does not advance) or outside the timestamp window is refused on both sides; the
-  last is the typed error `clock_skew`. The handshake frames — `register`, `registered`,
-  `registration_denied` — are the only unsigned ones.
+  `seq` does not advance), carries no `seq` at all, or is outside the timestamp window is
+  refused on both sides; the last is the typed error `clock_skew`. The handshake frames —
+  `register`, `registered`, `registration_denied` — are the only unsigned ones.
 - **Capabilities** — the message types an agent handles and the Backend may send to it.
-  Negotiated at registration; enforced on both ends.
+  Negotiated at registration; enforced on both ends. An agent declares its granted message
+  types, so a revoked one is refused by the Backend before it reaches the laptop.
 - **Typed error** — how the Backend and the Laptop Agent refuse each other: a value with
   `success: false`, a machine-readable `error_type` (`reason` on a `registration_denied`)
   and a human-readable `error`. Never a bare string, and never a timeout standing in for a
-  refusal.
+  refusal. The laptop's own refusals include `workspace_not_approved`, `grant_required` and
+  `protected_path`.
 - **Manual terminal** (human channel) — commands typed by the phone user in the IDE
-  terminal. Shell semantics, typo-guarded, granted separately on the laptop.
+  terminal. Shell semantics, typo-guarded, granted separately on the laptop. On the wire:
+  `command` (the user's line, as typed) + `origin: "human"`; logged on the laptop as
+  `origin: human`.
 - **Agent channel** — commands issued by an agent path rather than typed by a human.
-  Executed argv-only under the **Command policy**.
+  Executed argv-only under the **Command policy**. On the wire: `argv` + `origin: "agent"`,
+  with an absolute `cwd` inside an approved root; free text for the program (a prompt, an
+  issue body) travels in `stdin`, never in the command line. The two channels never mix: a
+  shell string on the agent channel, or argv on the manual terminal, is refused.
 - **Command policy** — the allowlist policy for agent-channel commands
-  (`security/command_policy.py`), applied on the server and re-checked on the laptop.
+  (`security/command_policy.py`), applied on the server and re-checked on the laptop. It
+  admits a program by its bare name only, and splits what it admits in two: programs that
+  treat their arguments as data, and **code runners** (interpreters, package managers,
+  build tools, containers, test runners, config-loading tools, `env`) that execute code or
+  commands through theirs — refused with `grant_required` until the laptop user grants
+  `run_code`. For `git` it also refuses the arguments through which git runs a program, goes
+  to another repository, or reads a file of the model's as its own (`git config` only reads;
+  `--template`, `--upload-pack`, `submodule update`, `bisect run`, `rebase --exec`, an
+  `ext::` URL); for the other programs, the options that make them run code or take their
+  settings from a file (`find -exec`, `curl -K`, `code --install-extension`). And no command
+  on the agent channel names a path in **Git's directory** — as an argument or as its cwd.
+- **Git's directory** — `.git`, at any depth, and the `.git` file of a linked work tree;
+  inside an approved root, and still not the agent's to change: `git` is allow-listed and
+  runs what it finds there (a hook on the next commit, an alias, a filter — for the laptop
+  user as well). A write is refused with `protected_path`, by the name and by where the path
+  really leads (a link into it, Windows' 8.3 name `GIT~1`), and so is a write below any
+  directory that holds git's HEAD, objects and refs, whatever it is called. `.git/config` is
+  not read either (a remote URL can carry a credential); other reads are. The manual terminal
+  is not affected.
+- **Audit trail** — `~/.jarvis/audit.log` on the laptop: one JSON line for every command
+  run, every command refused and every file operation refused, a command with its origin
+  (`agent` or `human`). It says what ran and never a credential: every value is masked on
+  the way in.
 - **Request id** — the server-minted correlation id on every command. The laptop dedupes
   on it: a repeated id never runs twice; it is answered with the first outcome (or the
   typed error `duplicate` when that outcome was not kept).

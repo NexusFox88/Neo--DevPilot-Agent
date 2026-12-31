@@ -9,7 +9,7 @@ Start a [local Hexagon control plane](https://docs.hexagon.autos/en/start/local)
 - Keep `JARVIS_API_KEY` configured. These routes require the Admin key even in development.
 - Point `HEXAGON_DATA_DIR` at the local control plane's private data directory.
 - Generate `HEXAGON_BINDING_KEY` once with `python -c "import secrets; print(secrets.token_hex(32))"`. Keep it in the backend secret store.
-- Set `HEXAGON_INSTANCE_ID` to a fresh UUID for this installation. Keep both the UUID and the binding key stable across workers and restarts.
+- Set `HEXAGON_INSTANCE_ID` to a fresh UUID for this installation. Keep both stable across restarts. Run one backend process. The native startup sweep can mark work owned by another process as failed.
 
 Restart the backend. Leave `HEXAGON_INSTANCE_ID` unset to disable the routes and skip the SDK import. Only the backend needs the SDK.
 

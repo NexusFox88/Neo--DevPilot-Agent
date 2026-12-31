@@ -22,14 +22,16 @@ import json
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, Iterable, Optional, Any
+from typing import Dict, Iterable, Optional, Any, Sequence
 from dataclasses import dataclass, field
 
 from jarvis.config import get_settings
+from jarvis.core.constants import DEFAULT_COMMAND_TIMEOUT, DEFAULT_STREAM_TIMEOUT
 from jarvis.core.identifiers import normalize_device_id
 from jarvis.core.logging import get_logger
 from jarvis.devices import protocol
 from jarvis.security import hmac_auth
+from jarvis.security.command_policy import assess_agent_argv
 from jarvis.security.redact import register_secret, unregister_secret
 
 logger = get_logger("jarvis.devices.agent_registry")
@@ -487,7 +489,37 @@ class AgentRegistry:
         Send a typed WebSocket message to an agent and wait for the matching response.
 
         payload must include \"type\". request_id is assigned here — do not pass it.
+
+        Never a command: `execute` and `execute_stream` are built by
+        `_command_frame`, where the command policy runs (see
+        `send_argv_to_agent` / `send_command_to_agent`).
         """
+        msg_type = payload.get("type")
+        if isinstance(msg_type, str) and msg_type in protocol.COMMAND_TYPES:
+            # Refused before any lookup, so the answer never depends on the
+            # laptop's state. A command frame handed here would reach it
+            # unassessed — this is the way around the command policy.
+            logger.warning(
+                "Refused a '%s' frame handed to send_agent_request: command frames "
+                "are built only by _command_frame", msg_type,
+            )
+            return protocol.failure(
+                protocol.INVALID_REQUEST,
+                f"a '{msg_type}' frame is built by the command channel "
+                "(send_argv_to_agent / send_command_to_agent), where the command "
+                "policy runs; it cannot be sent as a raw payload",
+            )
+        return await self._dispatch_request(device_id, payload, wait_timeout)
+
+    async def _dispatch_request(
+        self,
+        device_id: str,
+        payload: dict,
+        wait_timeout: Optional[int] = None,
+    ) -> dict:
+        """Send one judged request and wait for its matching response — the
+        body of `send_agent_request`. `_send_execute` comes here directly,
+        with a frame `_command_frame` built; nothing else sends a command."""
         agent = self.get_agent(device_id)
         if not agent:
             return protocol.failure(protocol.AGENT_NOT_FOUND, f"Agent {device_id} not found", _offline=True)
@@ -502,12 +534,8 @@ class AgentRegistry:
         if refusal:
             return refusal
 
-        msg_type = payload.get("type")
         if wait_timeout is None:
-            if msg_type == "execute":
-                wait_timeout = int(payload.get("timeout", 60)) + 10
-            else:
-                wait_timeout = 120
+            wait_timeout = 120
 
         try:
             req_id = str(uuid.uuid4())[:12]
@@ -553,37 +581,182 @@ class AgentRegistry:
             logger.error(traceback.format_exc())
             return protocol.failure(protocol.SEND_FAILED, str(e))
 
+    # ── Commands ───────────────────────────────────────────────────────────
+    # Two channels, two shapes, one rule each (#25):
+    #
+    #   send_argv_to_agent      origin "agent"  — an argv the command policy
+    #                                           allows, run on the laptop with
+    #                                           no shell inside an approved root
+    #   send_command_to_agent   origin "human"  — the phone user's own shell
+    #                                           line, typed in the manual
+    #                                           terminal, kept as typed
+    #
+    # The Laptop Agent refuses a frame that mixes the two (a string on the
+    # agent channel, argv on the manual terminal, no origin at all).
+
+    def _unavailable(self, agent: Optional[RegisteredAgent], device_id: str) -> dict:
+        """The typed offline/not-found answer, or an empty dict when the
+        laptop can be sent to."""
+        if not agent:
+            return protocol.failure(protocol.AGENT_NOT_FOUND, f"Agent {device_id} not found", _offline=True)
+        if agent.status != "online":
+            return protocol.failure(protocol.AGENT_OFFLINE, f"Agent is {agent.status}", _offline=True)
+        return {}
+
+    def _command_frame(
+        self,
+        agent: RegisteredAgent,
+        message_type: str,
+        *,
+        command: object = None,
+        argv: object = None,
+        cwd: Optional[str] = None,
+        stdin: Optional[str] = None,
+    ) -> tuple[Optional[dict], Optional[dict]]:
+        """The frame for one command on its channel — without the timeout —
+        or the typed error that keeps it off the wire. Give exactly one of
+        `command` (manual terminal) and `argv` (agent channel).
+
+        The agent channel is where the command policy meets the wire: every
+        argv any sender hands over is assessed here, so nothing unassessed
+        can reach a laptop. (The laptop applies the same rules again, plus
+        what only it knows: its approved roots and its grants.) The manual
+        terminal is the user's own line and travels as typed.
+
+        `argv` and `command` name two different channels; a call that hands
+        over both is refused — neither wins by being checked first.
+        """
+        if argv is not None and command is not None:
+            return None, protocol.failure(
+                protocol.INVALID_REQUEST,
+                "a command frame carries either argv (agent) or command (human), not both",
+            )
+        if argv is not None:
+            if not isinstance(argv, (list, tuple)):
+                return None, protocol.failure(
+                    protocol.INVALID_REQUEST,
+                    "an agent-channel command is an argv (a JSON array of strings); a shell "
+                    "string goes through assess_agent_command first",
+                )
+            bad_cwd = protocol.cwd_error(cwd)
+            if bad_cwd:
+                return None, bad_cwd
+            bad_stdin = protocol.stdin_error(stdin)
+            if bad_stdin:
+                return None, bad_stdin
+            plat = str(getattr(agent, "platform", "") or "").lower()
+            platform = "posix" if plat and not plat.startswith("win") else "windows"
+            decision, _ = assess_agent_argv(argv, platform, cwd=cwd)
+            if not decision.allowed:
+                from jarvis.security.audit import audit_log
+
+                audit_log(
+                    "agent_command_blocked",
+                    pairing_code=agent.device_id,
+                    detail={"argv": list(argv)[:32], "reason": decision.reason},
+                    success=False,
+                )
+                return None, protocol.failure(
+                    protocol.REJECTED_COMMAND, decision.reason or "Command not allowed",
+                )
+            frame: dict = {"type": message_type, "argv": list(argv), "origin": protocol.ORIGIN_AGENT}
+            if stdin is not None:
+                frame["stdin"] = stdin
+        else:
+            if not isinstance(command, str) or not command.strip():
+                return None, protocol.failure(
+                    protocol.INVALID_REQUEST,
+                    "the manual terminal sends a command string (origin: human); "
+                    "an agent-channel command goes through send_argv_to_agent",
+                )
+            bad_cwd = protocol.cwd_error(cwd)
+            if bad_cwd:
+                return None, bad_cwd
+            frame = {"type": message_type, "command": command, "origin": protocol.ORIGIN_HUMAN}
+        if cwd is not None:
+            frame["cwd"] = cwd
+        return frame, None
+
+    @staticmethod
+    def _execute_result(response: dict) -> dict:
+        if not response.get("success") and "exit_code" not in response:
+            # Refused on this side (offline, undeclared type, policy,
+            # superseded) or an agent `error` frame: no process ran, so
+            # there is no output.
+            return _no_process_result(response)
+        if "success" not in response:
+            response["success"] = response.get("type") != "error"
+        return response
+
+    async def _send_execute(self, device_id: str, timeout: int, **channel) -> dict:
+        """Judge and send one `execute` frame, wait for its result, and
+        shape the answer: a result carries stdout/stderr/exit_code even when
+        nothing ran. `channel` is `argv=…` (+ `stdin=…`) or `command=…`,
+        plus `cwd=…`."""
+        timeout = protocol.clamp_timeout(timeout, DEFAULT_COMMAND_TIMEOUT)
+        agent = self.get_agent(device_id)
+        unavailable = self._unavailable(agent, device_id)
+        if unavailable:
+            return _no_process_result(unavailable)
+        frame, refusal = self._command_frame(agent, "execute", **channel)
+        if refusal:
+            return _no_process_result(refusal)
+        self._log_command(device_id, frame)
+        response = await self._dispatch_request(
+            device_id, {**frame, "timeout": timeout}, wait_timeout=timeout + 10,
+        )
+        return self._execute_result(response)
+
+    @staticmethod
+    def _log_command(device_id: str, frame: dict) -> None:
+        """The server-side evidence that a command was sent, whole — the
+        command is the evidence, and the logging filter masks whatever
+        credential it carries (#53). The manual terminal's line is the
+        long-standing one; the agent channel names its origin."""
+        if "argv" in frame:
+            logger.info(
+                "AUDIT LOG | Target: %s | Command [%s]: %s",
+                device_id, frame["origin"], " ".join(frame["argv"]),
+            )
+        else:
+            logger.info("AUDIT LOG | Target: %s | Command: %s", device_id, frame["command"])
+
+    async def send_argv_to_agent(
+        self,
+        device_id: str,
+        argv: Sequence[str],
+        *,
+        cwd: Optional[str] = None,
+        stdin: Optional[str] = None,
+        timeout: int = DEFAULT_COMMAND_TIMEOUT,
+    ) -> dict:
+        """Agent channel: run an allow-listed argv on the laptop, no shell.
+
+        `argv` must already be an argv — a sender that has a command STRING
+        from the model goes through `assess_agent_command` first (see
+        run_paired_command). `cwd` is sent only when given: the laptop
+        answers `workspace_not_approved` for an agent-channel command with
+        none, since it must run inside an approved root. `stdin` is free
+        text for the program (a prompt, a message body) — the way text that
+        may hold shell syntax reaches a CLI without being parsed as any.
+        """
+        return await self._send_execute(device_id, timeout, argv=argv, cwd=cwd, stdin=stdin)
+
     async def send_command_to_agent(
         self,
         device_id: str,
         command: str,
-        timeout: int = 60,
+        timeout: int = DEFAULT_COMMAND_TIMEOUT,
         cwd: Optional[str] = None,
     ) -> dict:
-        """Send a shell command to an agent and wait for response.
+        """Manual terminal: send the phone user's own shell line, as typed.
 
-        `cwd` is sent only when given, so an agent that never asked for one
-        sees exactly the frame it always did.
+        This is the human channel and only that — a string is never sent on
+        the agent channel. The typo-guard (`assess_human_command`) is the
+        route's job; the laptop then requires its `manual_terminal` grant
+        and logs the command as origin: human.
         """
-        logger.info(f"AUDIT LOG | Target: {device_id} | Command: {command}")
-        bad_cwd = protocol.cwd_error(cwd)
-        if bad_cwd:
-            return _no_process_result(bad_cwd)
-
-        payload = {"type": "execute", "command": command, "timeout": timeout}
-        if cwd is not None:
-            payload["cwd"] = cwd
-        response = await self.send_agent_request(device_id, payload, wait_timeout=timeout + 10)
-
-        if not response.get("success") and "exit_code" not in response:
-            # Refused on this side (offline, undeclared type, superseded) or
-            # an agent `error` frame: no process ran, so there is no output.
-            return _no_process_result(response)
-
-        if "success" not in response:
-            response["success"] = response.get("type") != "error"
-
-        return response
+        return await self._send_execute(device_id, timeout, command=command, cwd=cwd)
 
     def handle_stream_message(self, device_id: str, message: dict):
         """Route a stream_chunk or stream_end message to the appropriate queue."""
@@ -611,52 +784,36 @@ class AgentRegistry:
                 "exit_code": message.get("exit_code", -1),
             })
 
-    async def stream_command_from_agent(
-        self,
-        device_id: str,
-        command: str,
-        timeout: int = 300,
-        cwd: Optional[str] = None,
+    async def _stream_execute(
+        self, device_id: str, timeout: int, default_timeout: int, **channel
     ):
-        """
-        Send a streaming execute command and yield stdout lines as they arrive.
-
-        Yields dicts: {"type": "chunk", "data": "line..."} or {"type": "end", ...}
-        """
-        bad_cwd = protocol.cwd_error(cwd)
-        if bad_cwd:
-            yield protocol.stream_end(bad_cwd["error_type"], bad_cwd["error"])
+        """Judge and send one `execute_stream` frame, then yield what the
+        laptop sends back. A command refused before it runs ends the stream
+        in one typed error. `channel` as for `_send_execute`."""
+        timeout = protocol.clamp_timeout(timeout, default_timeout)
+        agent = self.get_agent(device_id)
+        unavailable = self._unavailable(agent, device_id)
+        if unavailable:
+            yield protocol.stream_end(unavailable["error_type"], unavailable["error"])
             return
-
-        did = normalize_agent_device_id(device_id)
-        agent = self.get_agent(did)
-        if not agent:
-            yield protocol.stream_end(protocol.AGENT_NOT_FOUND, "Agent not found")
-            return
-
-        if agent.status != "online":
-            yield protocol.stream_end(protocol.AGENT_OFFLINE, f"Agent is {agent.status}")
-            return
-
+        # Capability gate: a stream to an agent that did not declare
+        # execute_stream ends here, typed, instead of on a silent socket.
         refusal = agent.refusal_for("execute_stream")
+        if refusal:
+            yield protocol.stream_end(refusal["error_type"], refusal["error"])
+            return
+        frame, refusal = self._command_frame(agent, "execute_stream", **channel)
         if refusal:
             yield protocol.stream_end(refusal["error_type"], refusal["error"])
             return
 
         req_id = str(uuid.uuid4())[:12]
-        queue = asyncio.Queue()
+        queue: asyncio.Queue = asyncio.Queue()
         agent.pending_streams[req_id] = queue
-
         try:
-            message = {
-                "type": "execute_stream",
-                "command": command,
-                "timeout": timeout,
-                "request_id": req_id,
-                "session_token": agent.session_token,
-            }
-            if cwd is not None:
-                message["cwd"] = cwd
+            # The one signed, sequenced send path (#55): never a raw write.
+            message = {**frame, "timeout": timeout, "request_id": req_id,
+                       "session_token": agent.session_token}
             failure = await self.send_frame(agent, message)
             if failure:
                 yield protocol.stream_end(failure["error_type"], failure["error"])
@@ -676,6 +833,42 @@ class AgentRegistry:
                     return
         finally:
             agent.pending_streams.pop(req_id, None)
+
+    async def stream_argv_to_agent(
+        self,
+        device_id: str,
+        argv: Sequence[str],
+        *,
+        cwd: Optional[str] = None,
+        stdin: Optional[str] = None,
+        timeout: int = DEFAULT_STREAM_TIMEOUT,
+    ):
+        """Agent channel, streaming: an allow-listed argv, no shell — for a
+        long-running program whose output the phone reads as it arrives.
+        Same rules as `send_argv_to_agent`.
+
+        Yields dicts: {"type": "chunk", "data": "line..."} or {"type": "end", ...}
+        """
+        async for item in self._stream_execute(
+            device_id, timeout, DEFAULT_STREAM_TIMEOUT, argv=argv, cwd=cwd, stdin=stdin,
+        ):
+            yield item
+
+    async def stream_command_from_agent(
+        self,
+        device_id: str,
+        command: str,
+        timeout: int = DEFAULT_STREAM_TIMEOUT,
+        cwd: Optional[str] = None,
+    ):
+        """Manual terminal, streaming: the phone user's own shell line.
+
+        Yields dicts: {"type": "chunk", "data": "line..."} or {"type": "end", ...}
+        """
+        async for item in self._stream_execute(
+            device_id, timeout, DEFAULT_STREAM_TIMEOUT, command=command, cwd=cwd,
+        ):
+            yield item
 
 
 # Global instance
